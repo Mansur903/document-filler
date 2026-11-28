@@ -1,11 +1,15 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from certificate_parser import merge_marriage_certificate_pages
+from recognize_passport import recognize_document
 
 
 def block(text: str, x: int, y: int, width: int = 220, height: int = 40) -> dict[str, object]:
@@ -103,6 +107,80 @@ class MarriageCertificateLayoutTest(unittest.TestCase):
         data = merge_marriage_certificate_pages([blocks])
         self.assertIsNone(data["marriageCertificateSpouse1DateOfBirth"])
         self.assertEqual(data["marriageCertificateSpouse2DateOfBirth"], "1984-03-21")
+
+    def test_keeps_fields_at_different_scales_and_excludes_adjacent_rows(self) -> None:
+        blocks = marriage_blocks()
+        next(item for item in blocks if item["text"] == "Дата выдачи«")["text"] = "Ата выдани"
+        next(item for item in blocks if item["text"].startswith("После заключения"))["text"] = (
+            "После заклочения брака присвоены фамилии:"
+        )
+        blocks.extend([
+            block("28", 1605, 1331, 65, 20),
+            block("97200002 Дворец бракосочетания", 1008, 1948, 965, 45),
+            block("19", 460, 760, 14, 14),
+        ])
+        after_rows = [
+            item for item in blocks
+            if item["text"] in {"мужу", "женe", "ПЕТРОВ", "Петрова"} and item["box"][1] > 1500
+        ]
+        for item in after_rows:
+            left, _, right, _ = item["box"]
+            top = 1609 if item["text"] in {"мужу", "ПЕТРОВ"} else 1635
+            item["box"] = (left, top, right, top + 24)
+
+        baseline = merge_marriage_certificate_pages([marriage_blocks()])
+        for scale in (0.5, 1, 2):
+            with self.subTest(scale=scale):
+                resized = [
+                    {**item, "box": tuple(round(value * scale) for value in item["box"])}
+                    for item in blocks
+                ]
+                self.assertEqual(merge_marriage_certificate_pages([resized]), baseline)
+
+    def test_keeps_spouse_fields_when_one_surname_label_is_unreadable(self) -> None:
+        blocks = marriage_blocks()
+        first_label = next(item for item in blocks if item["text"] == "(фамилия)")
+        first_label["text"] = "(фам…)"
+
+        data = merge_marriage_certificate_pages([blocks])
+        self.assertIsNone(data["marriageCertificateSpouse1SurnameBefore"])
+        self.assertEqual(data["marriageCertificateSpouse1GivenNameBefore"], "Иван")
+        self.assertEqual(data["marriageCertificateSpouse1DateOfBirth"], "1980-03-15")
+        self.assertEqual(data["marriageCertificateSpouse2SurnameBefore"], "Сидорова")
+        self.assertEqual(data["marriageCertificateSpouse2GivenNameBefore"], "Мария")
+        self.assertEqual(data["marriageCertificateSpouse2DateOfBirth"], "1984-03-21")
+
+    def test_retries_missing_pdf_day_and_keeps_unspecified_nationalities_empty(self) -> None:
+        blocks = [item for item in marriage_blocks() if item["text"] not in {"15", "pusskий", "pycckaя"}]
+        for item in blocks:
+            if item["text"] in {"1980", "1984"}:
+                item["text"] += " р."
+            elif item["text"] == "Дата выдачи«":
+                item["text"] = "Выдачи"
+            elif item["text"] == "2021" and item["box"][1] > 2000:
+                item["text"] = "2021r."
+            elif item["text"] == "Российская Федерация" and item["box"][1] < 1000:
+                item["text"] = "Республика Казахстан"
+        page = {
+            "rec_texts": [item["text"] for item in blocks],
+            "rec_boxes": [item["box"] for item in blocks],
+            "doc_preprocessor_res": {"output_img": np.full((2800, 2100, 3), 240, dtype=np.uint8)},
+        }
+        ocr = Mock()
+        ocr.predict.side_effect = [
+            [page],
+            [{"rec_texts": ['«15»'], "rec_scores": [0.97]}],
+        ]
+        with patch.dict(sys.modules, {"paddleocr": Mock(PaddleOCR=Mock(return_value=ocr))}):
+            data = recognize_document(Path("marriage.pdf"), "russianMarriageCertificate")
+
+        self.assertEqual(ocr.predict.call_count, 2)
+        self.assertEqual(data["marriageCertificateSpouse1DateOfBirth"], "1980-03-15")
+        self.assertEqual(data["marriageCertificateSpouse2DateOfBirth"], "1984-03-21")
+        self.assertEqual(data["marriageCertificateIssueDate"], "2021-05-12")
+        self.assertEqual(data["marriageCertificateSpouse1Citizenship"], "Республика Казахстан")
+        self.assertIsNone(data["marriageCertificateSpouse1Nationality"])
+        self.assertIsNone(data["marriageCertificateSpouse2Nationality"])
 
 
 if __name__ == "__main__":

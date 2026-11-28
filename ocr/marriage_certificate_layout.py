@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
 import re
 from typing import cast
@@ -10,7 +11,8 @@ from passport_data_model import MarriageCertificateData, OcrTextBlock
 
 
 MONTHS = {
-    month: index for index, month in enumerate(
+    month: index
+    for index, month in enumerate(
         ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"),
         start=1,
     )
@@ -19,202 +21,299 @@ NATIONALITY_LOOKALIKES = str.maketrans({
     "p": "р", "u": "у", "y": "у", "c": "с", "s": "с", "k": "к", "a": "а", "e": "е", "o": "о",
 })
 SERIES_LOOKALIKES = str.maketrans({"Φ": "Ф", "P": "Р", "F": "Ф", "B": "В", "A": "А", "H": "Н", "K": "К"})
-PERSON_NAME = re.compile(r"[А-ЯЁ][а-яё-]+\s+[А-ЯЁ][а-яё-]+", re.IGNORECASE)
-SURNAME = re.compile(r"[А-ЯЁ][а-яё-]{2,}", re.IGNORECASE)
-DATE_TEXT = re.compile(r"(?<!\d)(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\s+(\d{4})(?!\d)", re.IGNORECASE)
+LABEL_LOOKALIKES = str.maketrans("ABCEHKMOPTXYЁ", "АВСЕНКМОРТХУЕ")
+WORD = r"[А-ЯЁа-яё]+(?:-[А-ЯЁа-яё]+)*"
+SURNAME = re.compile(WORD)
+PERSON_NAME = re.compile(rf"{WORD}(?:\s+{WORD})?")
+COUNTRY = re.compile(rf"{WORD}(?:\s+{WORD})*")
+NATIONALITY = re.compile(r"[А-Яа-яЁёA-Za-z]{4,}")
+PLACE = re.compile(r"[А-ЯЁа-яё][А-ЯЁа-яё0-9\s.,\-–()№/]*")
+DAY = re.compile(r"""["«»'“”„]?\s*(\d{1,2})\s*["«»'“”„]?""")
+YEAR = re.compile(r"((?:19|20)\d{2})\s*[ГгРрRrPp]?\.?")
+DATE_TEXT = re.compile(rf"(?<!\d)(\d{{1,2}})\s+({'|'.join(MONTHS)})\s+(\d{{4}})(?!\d)", re.IGNORECASE)
 SERIES_NUMBER = re.compile(r"\b([IVX]{1,4})[-–]([А-ЯA-ZΦ]{2,4})\s*(?:№|N|NO)\s*(\d{4,10})\b", re.IGNORECASE)
+REGISTRATION_LABEL = r"^МЕСТО\s+ГОСУДАРСТВЕННОЙ\s+РЕГИСТРАЦИИ"
+ISSUE_PLACE_LABEL = r"^МЕСТО\s+ВЫДАЧИ\s+СВИДЕТЕЛЬСТВА"
+SURNAME_LABEL = r"^\(?ФАМИЛИЯ\)?$"
+NAME_LABEL = r"^\(?\s*ИМЯ[,\s]+ОТЧЕСТВО"
+PLACE_LABEL = r"^\(?\s*МЕСТО\s+РОЖДЕНИЯ"
+DayReader = Callable[[tuple[int, int, int, int]], int | None]
 
 
-def parse_marriage_certificate_layout(blocks: list[OcrTextBlock]) -> MarriageCertificateData | None:
-    """Parses spouses and registration from values printed around small labels."""
-    surname_labels = [block for block in sorted(blocks, key=_mid_y) if re.fullmatch(r"\(?фамилия\)?", block["text"].strip(), re.IGNORECASE)]
-    marriage_marker = _find(blocks, r"ЗАКЛЮЧИЛИ\s+БРАК")
-    after_marker = _find(blocks, r"ПОСЛЕ\s+ЗАКЛЮЧЕНИЯ\s+БРАКА")
-    if len(surname_labels) != 2 or marriage_marker is None or after_marker is None:
+def parse_marriage_certificate_layout(
+    blocks: list[OcrTextBlock], reread_day: DayReader | None = None
+) -> MarriageCertificateData | None:
+    """Parses each spouse's section and aligns ceremony data with the form's labels."""
+    blocks = sorted(blocks, key=lambda block: (_mid_y(block), block["box"][0]))
+    marriage_marker = _find(blocks, r"^ЗАКЛЮЧИЛИ\s+БРАК\b")
+    if marriage_marker is None:
         return None
-    if _mid_y(surname_labels[1]) >= _mid_y(marriage_marker):
+    before_marriage = [block for block in blocks if _mid_y(block) < _mid_y(marriage_marker)]
+    sections = _spouse_sections(before_marriage)
+    if sections is None:
         return None
 
     result: dict[str, str | None] = {key: None for key in MarriageCertificateData.__annotations__}
-    for role, label in enumerate(surname_labels, start=1):
-        prefix = f"marriageCertificateSpouse{role}"
-        result[f"{prefix}SurnameBefore"] = _surname_before(blocks, label)
-        name = _name_after(blocks, label)
-        if name:
-            result[f"{prefix}GivenNameBefore"], result[f"{prefix}PatronymicBefore"] = name
-        citizenship_label = _next_label(blocks, label, r"ГРАЖДАНСТВО")
-        if citizenship_label:
-            result[f"{prefix}Citizenship"] = _value_above(blocks, citizenship_label, 80)
-        date_label = _next_label(blocks, label, r"ДАТА\s+РОЖДЕНИЯ")
-        if date_label:
-            result[f"{prefix}DateOfBirth"] = _split_date(_near(blocks, _mid_y(date_label) - 30, 55))
-        nationality_label = _next_label(blocks, label, r"НАЦИОНАЛЬНОСТЬ")
-        if nationality_label:
-            result[f"{prefix}Nationality"] = _nationality(blocks, nationality_label)
-        place_label = _next_label(blocks, label, r"МЕСТО\s+РОЖДЕНИЯ")
-        if place_label:
-            result[f"{prefix}PlaceOfBirth"] = _place_above(blocks, place_label)
+    for role, (section, surname_label) in enumerate(sections, start=1):
+        fields = _spouse_fields(before_marriage, section, surname_label, marriage_marker["box"][0], reread_day)
+        for field, value in fields.items():
+            result[f"marriageCertificateSpouse{role}{field}"] = value
 
-    result["marriageCertificateMarriageDate"] = _inline_date(blocks, marriage_marker)
-    record_marker = _find(blocks, r"СОСТАВЛЕНА\s+ЗАПИСЬ\s+АКТА\s+О\s+ЗАКЛЮЧЕНИИ\s+БРАКА")
-    record_date_marker = _find(blocks, r"^О\s+ЧЕМ$")
-    if record_date_marker:
-        result["marriageCertificateRecordDate"] = _split_date(_near(blocks, _mid_y(record_date_marker), 45))
+    registration = [block for block in blocks if _mid_y(block) > _mid_y(marriage_marker)]
+    result["marriageCertificateMarriageDate"] = _one({
+        value for block in _row(blocks, marriage_marker)
+        if (value := _date_text(block["text"]))
+    })
+    record_marker = _find(registration, r"^СОСТАВЛЕНА\s+ЗАПИСЬ\s+АКТА\b")
+    record_date = _find(registration, r"^О\s+ЧЕМ$")
     if record_marker:
-        result["marriageCertificateRecordNumber"] = _record_number(blocks, record_marker)
+        result["marriageCertificateRecordNumber"] = _record_number(registration, record_marker)
+    if record_date:
+        result["marriageCertificateRecordDate"] = _split_date(_row(registration, record_date))
 
-    husband = _find(blocks, r"^МУЖУ$")
-    wife = _find(blocks, r"^ЖЕН[ЕЁE]$")
-    if husband:
-        result["marriageCertificateSpouse1SurnameAfter"] = _surname_near_marker(blocks, husband)
-    if wife:
-        result["marriageCertificateSpouse2SurnameAfter"] = _surname_near_marker(blocks, wife)
+    after_marker = _find(registration, r"^ПОСЛЕ\s+ЗАКЛЮЧЕНИЯ\s+БРАКА")
+    office_marker = _find(registration, REGISTRATION_LABEL)
+    issue_place = _find(registration, ISSUE_PLACE_LABEL)
+    surname_start = after_marker or record_marker or marriage_marker
+    surname_section = [
+        block for block in registration
+        if _mid_y(block) > _mid_y(surname_start)
+        and (office_marker is None or _mid_y(block) < _mid_y(office_marker))
+    ]
+    for role, pattern in ((1, r"^МУЖУ\b"), (2, r"^ЖЕНЕ\b")):
+        result[f"marriageCertificateSpouse{role}SurnameAfter"] = _surname_after(surname_section, pattern)
 
-    registration_marker = _find(blocks, r"МЕСТО\s+ГОСУДАРСТВЕННОЙ\s+РЕГИСТРАЦИИ")
-    issue_place_marker = _find(blocks, r"МЕСТО\s+ВЫДАЧИ\s+СВИДЕТЕЛЬСТВА")
-    if registration_marker and issue_place_marker:
-        office_lines = [
-            re.sub(r"^\d{6,10}\s+", "", block["text"].strip())
-            for block in sorted(blocks, key=_mid_y)
-            if _mid_y(registration_marker) - 20 <= _mid_y(block) < _mid_y(issue_place_marker) - 55
-            and block["box"][0] >= registration_marker["box"][2] - 50
-            and block["box"][3] - block["box"][1] >= 35
-            and not block["text"].startswith("(")
-            and "ГОСУДАРСТВЕННАЯ РЕГИСТРАЦИЯ" not in block["text"].upper()
-        ]
-        result["marriageCertificateRegistryOffice"] = " ".join(office_lines) or None
+    if office_marker and issue_place:
+        result["marriageCertificateRegistryOffice"] = _registry_office(registration, office_marker, issue_place)
+    issue_section = [
+        block for block in registration if issue_place is None or _mid_y(block) > _mid_y(issue_place)
+    ]
+    issue_date = _find(issue_section, r"^(?:Д?АТА\s+)?ВЫДА[ЧН]И\b")
+    if issue_date:
+        date_row = _row(issue_section, issue_date)
+        result["marriageCertificateIssueDate"] = _split_date(date_row)
 
-    issue_date_marker = _find(blocks, r"ДАТА\s+ВЫДАЧИ")
-    if issue_date_marker:
-        result["marriageCertificateIssueDate"] = _split_date(_near(blocks, _mid_y(issue_date_marker), 55))
-    for block in sorted(blocks, key=_mid_y, reverse=True):
-        match = SERIES_NUMBER.search(block["text"])
-        if match:
-            result["marriageCertificateSeries"] = f"{match.group(1).upper()}-{match.group(2).upper().translate(SERIES_LOOKALIKES)}"
+    for block in reversed(registration):
+        if match := SERIES_NUMBER.search(block["text"]):
+            suffix = match.group(2).upper().translate(SERIES_LOOKALIKES)
+            result["marriageCertificateSeries"] = f"{match.group(1).upper()}-{suffix}"
             result["marriageCertificateNumber"] = match.group(3)
             break
     return cast(MarriageCertificateData, result)
+
+
+def _spouse_sections(
+    blocks: list[OcrTextBlock],
+) -> list[tuple[list[OcrTextBlock], OcrTextBlock | None]] | None:
+    surname_labels = [block for block in blocks if re.search(SURNAME_LABEL, _label(block))]
+    if len(surname_labels) == 2:
+        first, second = surname_labels
+        return [
+            ([block for block in blocks if _mid_y(first) < _mid_y(block) < _mid_y(second)], first),
+            ([block for block in blocks if _mid_y(block) > _mid_y(second)], second),
+        ]
+
+    name_labels = [block for block in blocks if re.search(NAME_LABEL, _label(block))]
+    if len(name_labels) != 2:
+        return None
+    first_name, second_name = name_labels
+    first_place = _find(
+        [block for block in blocks if _mid_y(first_name) < _mid_y(block) < _mid_y(second_name)],
+        PLACE_LABEL,
+    )
+    boundary = _mid_y(first_place) if first_place else (_mid_y(first_name) + _mid_y(second_name)) / 2
+    first_section = [block for block in blocks if _mid_y(block) <= boundary]
+    second_section = [block for block in blocks if _mid_y(block) > boundary]
+    return [
+        (section, _find([block for block in section if _mid_y(block) < _mid_y(name)], SURNAME_LABEL))
+        for section, name in zip((first_section, second_section), name_labels)
+    ]
+
+
+def _spouse_fields(
+    blocks: list[OcrTextBlock],
+    section: list[OcrTextBlock],
+    surname_label: OcrTextBlock | None,
+    left_margin: int,
+    reread_day: DayReader | None,
+) -> dict[str, str | None]:
+    surname = _value_above(blocks, surname_label, SURNAME)
+    name_label = _find(section, NAME_LABEL)
+    name = _value_above(section, name_label, PERSON_NAME)
+    name_parts = name.title().split() if name else []
+    nationality_label = _find(section, r"^\(?\s*НАЦ")
+    nationality = _value_above(section, nationality_label, NATIONALITY)
+    if nationality:
+        nationality = nationality.lower().translate(NATIONALITY_LOOKALIKES)
+        if not SURNAME.fullmatch(nationality):
+            nationality = None
+
+    return {
+        "SurnameBefore": surname.title() if surname else None,
+        "GivenNameBefore": name_parts[0] if name_parts else None,
+        "PatronymicBefore": name_parts[1] if len(name_parts) == 2 else None,
+        "Citizenship": _value_above(section, _find(section, r"^\(?\s*ГРАЖДАНСТВО\b"), COUNTRY),
+        "DateOfBirth": _birth_date(section, left_margin, reread_day),
+        "Nationality": nationality,
+        "PlaceOfBirth": _value_above(section, _find(section, PLACE_LABEL), PLACE),
+    }
 
 
 def _mid_y(block: OcrTextBlock) -> float:
     return (block["box"][1] + block["box"][3]) / 2
 
 
-def _near(blocks: list[OcrTextBlock], y: float, distance: float) -> list[OcrTextBlock]:
-    return [block for block in blocks if abs(_mid_y(block) - y) <= distance]
+def _height(block: OcrTextBlock) -> int:
+    return block["box"][3] - block["box"][1]
+
+
+def _label(block: OcrTextBlock) -> str:
+    return block["text"].strip().upper().translate(LABEL_LOOKALIKES)
 
 
 def _find(blocks: list[OcrTextBlock], pattern: str) -> OcrTextBlock | None:
-    matcher = re.compile(pattern, re.IGNORECASE)
-    return next((block for block in blocks if matcher.search(block["text"].strip())), None)
+    return next((block for block in blocks if re.search(pattern, _label(block))), None)
 
 
-def _next_label(blocks: list[OcrTextBlock], after: OcrTextBlock, pattern: str) -> OcrTextBlock | None:
-    matcher = re.compile(pattern, re.IGNORECASE)
-    return next((block for block in sorted(blocks, key=_mid_y) if _mid_y(after) < _mid_y(block) < _mid_y(after) + 300 and matcher.search(block["text"])), None)
-
-
-def _surname_before(blocks: list[OcrTextBlock], label: OcrTextBlock) -> str | None:
-    candidates = [
-        block["text"].strip().title()
-        for block in blocks
-        if 0 < _mid_y(label) - _mid_y(block) < 100
-        and abs((block["box"][0] + block["box"][2]) / 2 - (label["box"][0] + label["box"][2]) / 2) < 220
-        and SURNAME.fullmatch(block["text"].strip())
-        and block["box"][3] - block["box"][1] > (label["box"][3] - label["box"][1]) * 1.2
+def _row(blocks: list[OcrTextBlock], anchor: OcrTextBlock) -> list[OcrTextBlock]:
+    return [
+        block for block in blocks
+        if min(block["box"][3], anchor["box"][3]) - max(block["box"][1], anchor["box"][1])
+        >= min(_height(block), _height(anchor)) * 0.5 > 0
     ]
-    return candidates[0] if len(candidates) == 1 else None
 
 
-def _name_after(blocks: list[OcrTextBlock], label: OcrTextBlock) -> tuple[str, str] | None:
+def _one(values: set[str]) -> str | None:
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def _value_above(
+    blocks: list[OcrTextBlock], label: OcrTextBlock | None, pattern: re.Pattern[str]
+) -> str | None:
+    if label is None:
+        return None
+    left, _, right, _ = label["box"]
     candidates = [
-        block["text"].strip().title()
-        for block in blocks
-        if 0 < _mid_y(block) - _mid_y(label) < 85
-        and PERSON_NAME.fullmatch(block["text"].strip())
-        and block["box"][3] - block["box"][1] > (label["box"][3] - label["box"][1]) * 1.3
-        and "ФЕДЕРАЦИЯ" not in block["text"].upper()
+        block for block in blocks
+        if 0 < _mid_y(label) - _mid_y(block) <= 1.75 * max(_height(label), _height(block))
+        and block["box"][0] < right and block["box"][2] > left
+        and pattern.fullmatch(block["text"].strip())
     ]
-    return tuple(candidates[0].split()) if len(candidates) == 1 else None
-
-
-def _value_above(blocks: list[OcrTextBlock], label: OcrTextBlock, distance: float) -> str | None:
-    candidates = [
-        block["text"].strip()
-        for block in blocks
-        if 0 < _mid_y(label) - _mid_y(block) < distance
-        and block["box"][3] - block["box"][1] > (label["box"][3] - label["box"][1]) * 1.3
-        and re.search(r"РОССИЙСК|РОССИИ", block["text"].upper())
-    ]
-    return "Российская Федерация" if len(candidates) == 1 else None
-
-
-def _nationality(blocks: list[OcrTextBlock], label: OcrTextBlock) -> str | None:
-    candidates = {
-        block["text"].strip().lower().translate(NATIONALITY_LOOKALIKES)
-        for block in blocks
-        if 0 < _mid_y(label) - _mid_y(block) < 75
-        and abs((block["box"][0] + block["box"][2]) / 2 - (label["box"][0] + label["box"][2]) / 2) < 220
-        and re.fullmatch(r"[А-Яа-яЁёA-Za-z]{4,}", block["text"].strip())
-    }
-    return next(iter(candidates)) if len(candidates) == 1 else None
-
-
-def _place_above(blocks: list[OcrTextBlock], label: OcrTextBlock) -> str | None:
-    candidates = [
-        block["text"].strip()
-        for block in blocks
-        if 0 < _mid_y(label) - _mid_y(block) < 90
-        and block["box"][3] - block["box"][1] > (label["box"][3] - label["box"][1]) * 1.3
-        and "," in block["text"]
-        and len(block["text"]) > 18
-    ]
-    return candidates[0] if len(candidates) == 1 else None
-
-
-def _inline_date(blocks: list[OcrTextBlock], marker: OcrTextBlock) -> str | None:
-    candidates = [block["text"] for block in _near(blocks, _mid_y(marker), 55) if DATE_TEXT.search(block["text"])]
-    return _date_text(candidates[0]) if len(candidates) == 1 else None
+    if not candidates:
+        return None
+    nearest = max(candidates, key=_mid_y)
+    return _one({block["text"].strip() for block in _row(candidates, nearest)})
 
 
 def _date_text(value: str) -> str | None:
-    match = DATE_TEXT.search(value)
-    if not match:
-        return None
+    if match := DATE_TEXT.search(value):
+        return _calendar_date(int(match[3]), MONTHS[match[2].lower()], int(match[1]))
+    return None
+
+
+def _calendar_date(year: int, month: int, day: int) -> str | None:
     try:
-        return date(int(match.group(3)), MONTHS[match.group(2).lower()], int(match.group(1))).isoformat()
+        return date(year, month, day).isoformat()
     except ValueError:
         return None
 
 
-def _split_date(blocks: list[OcrTextBlock]) -> str | None:
-    years = {int(block["text"]) for block in blocks if re.fullmatch(r"(?:19|20)\d{2}", block["text"].strip())}
-    days = {int(block["text"]) for block in blocks if re.fullmatch(r"\d{1,2}", block["text"].strip())}
-    months = {index for block in blocks for month, index in MONTHS.items() if block["text"].strip().lower() == month}
-    if len(years) != 1 or len(days) != 1 or len(months) != 1:
+def _split_date(
+    blocks: list[OcrTextBlock], left_margin: int | None = None, reread_day: DayReader | None = None
+) -> str | None:
+    complete_dates = {value for block in blocks if (value := _date_text(block["text"]))}
+    if complete_dates:
+        return _one(complete_dates)
+
+    years = {int(match[1]) for block in blocks if (match := YEAR.fullmatch(block["text"].strip()))}
+    months = [block for block in blocks if block["text"].strip().lower() in MONTHS]
+    if len(years) != 1 or len(months) != 1:
         return None
-    try:
-        return date(next(iter(years)), next(iter(months)), next(iter(days))).isoformat()
-    except ValueError:
+    month = months[0]
+    # Tiny OCR boxes in the birth-date row can be misread quotation marks.
+    days = {
+        int(match[1]) for block in blocks
+        if (left_margin is None or _height(block) >= _height(month) * 0.6)
+        and (match := DAY.fullmatch(block["text"].strip()))
+    }
+    if not days and left_margin is not None and reread_day:
+        left, top, _, bottom = month["box"]
+        # The printed day slot is the first part of the space before the month.
+        right = left_margin + round((left - left_margin) * 2 / 3)
+        if right > left_margin:
+            day = reread_day((left_margin, top - round(_height(month) / 4), right, bottom))
+            if day is not None:
+                days.add(day)
+    if len(days) != 1:
         return None
+    return _calendar_date(years.pop(), MONTHS[month["text"].strip().lower()], days.pop())
+
+
+def _birth_date(section: list[OcrTextBlock], left_margin: int, reread_day: DayReader | None) -> str | None:
+    label = _find(section, r"^\(?\s*ДАТА\s+РОЖДЕНИЯ")
+    if label is None:
+        return None
+    left, _, right, _ = label["box"]
+    anchors = [
+        block for block in section
+        if 0 < _mid_y(label) - _mid_y(block) <= 1.5 * max(_height(label), _height(block))
+        and block["box"][0] < right and block["box"][2] > left
+        and (block["text"].strip().lower() in MONTHS or _date_text(block["text"]))
+    ]
+    if len(anchors) != 1:
+        return None
+    return _split_date(_row(section, anchors[0]), left_margin, reread_day)
 
 
 def _record_number(blocks: list[OcrTextBlock], marker: OcrTextBlock) -> str | None:
     candidates = {
         block["text"].strip()
-        for block in _near(blocks, _mid_y(marker), 60)
-        if block["box"][0] > marker["box"][2]
-        and re.fullmatch(r"\d{1,25}", block["text"].strip())
+        for block in _row(blocks, marker)
+        if block["box"][0] >= marker["box"][2] and re.fullmatch(r"\d{1,25}", block["text"].strip())
     }
-    return next(iter(candidates)) if len(candidates) == 1 else None
+    if match := re.search(r"№\s*(\d{1,25})$", marker["text"]):
+        candidates.add(match[1])
+    return _one(candidates)
 
 
-def _surname_near_marker(blocks: list[OcrTextBlock], marker: OcrTextBlock) -> str | None:
+def _surname_after(blocks: list[OcrTextBlock], pattern: str) -> str | None:
+    markers = [block for block in blocks if re.search(pattern, _label(block))]
+    if len(markers) != 1:
+        return None
+    marker = markers[0]
     candidates = {
-        block["text"].strip().title()
-        for block in _near(blocks, _mid_y(marker), 50)
-        if block["box"][0] > marker["box"][2] + 200
-        and SURNAME.fullmatch(block["text"].strip())
-        and block["box"][3] - block["box"][1] >= marker["box"][3] - marker["box"][1]
+        block["text"].strip().title() for block in _row(blocks, marker)
+        if block["box"][0] >= marker["box"][2] and SURNAME.fullmatch(block["text"].strip())
     }
-    return next(iter(candidates)) if len(candidates) == 1 else None
+    if (inline := marker["text"].strip().split(maxsplit=1)[1:]) and SURNAME.fullmatch(inline[0].strip()):
+        candidates.add(inline[0].strip().title())
+    return _one(candidates)
+
+
+def _registry_office(
+    blocks: list[OcrTextBlock], marker: OcrTextBlock, end: OcrTextBlock
+) -> str | None:
+    same_row = [
+        block for block in _row(blocks, marker)
+        if block["box"][0] >= marker["box"][2] and _office_line(block["text"])
+    ]
+    label = re.match(REGISTRATION_LABEL, _label(marker))
+    inline = _office_line(marker["text"].strip()[label.end():]) if label else None
+    if len(same_row) + bool(inline) != 1:
+        return None
+    head = same_row[0] if same_row else marker
+    first = inline or _office_line(head["text"])
+    continuation = [
+        value for block in blocks
+        if _mid_y(head) < _mid_y(block) < end["box"][1]
+        and block["box"][2] > head["box"][0] and block["box"][0] < head["box"][2]
+        and (value := _office_line(block["text"]))
+    ]
+    return " ".join([first, *continuation]) if first else None
+
+
+def _office_line(text: str) -> str | None:
+    text = re.sub(r"^\s*[:–-]?\s*(?:\d{6,10}[,\s]+)?", "", text).strip()
+    if text.startswith("(") or re.search(r"ГОСУДАРСТВЕННАЯ\s+РЕГИСТРАЦИЯ", text, re.IGNORECASE):
+        return None
+    return text if re.search(r"[А-Яа-яЁё]", text) else None

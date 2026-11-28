@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from certificate_parser import merge_birth_certificate_pages, merge_marriage_certificate_pages
 from internal_passport_parser import merge_internal_passport_pages, page_anchor_groups
+from marriage_certificate_layout import DAY
 from mrz_parser import parse_passport_data
 from ocr_config import (
     create_pipeline_settings,
@@ -216,43 +217,69 @@ def _retry_birth_mother_surname(
 
 def _reread_birth_word(ocr: Any, page: Any, block: OcrTextBlock) -> str | None:
     """Re-reads a word in the same raster and coordinates used by the first OCR pass."""
-    import numpy as np
-    from PIL import Image, ImageOps
-
-    pixels = page.get("doc_preprocessor_res", {}).get("output_img")
-    if not isinstance(pixels, np.ndarray) or pixels.ndim not in (2, 3):
-        return None
-
     left, top, right, bottom = block["box"]
     height = bottom - top
     if height <= 0 or right <= left:
         return None
     side_padding = 2 * round(height * 0.2)
     # Trim the lower edge to avoid including the printed annotation below the value.
-    left = max(0, left - side_padding)
-    top = max(0, top - round(height * 0.16))
-    right = min(pixels.shape[1], right + side_padding + round(height * 0.08))
-    bottom = min(pixels.shape[0], bottom - round(height * 0.24))
+    bounds = (
+        left - side_padding,
+        top - round(height * 0.16),
+        right + side_padding + round(height * 0.08),
+        bottom - round(height * 0.24),
+    )
+    candidates = {
+        text.casefold()
+        for text, score in _reread_crop(ocr, page, bounds, (1, 2))
+        if score >= 0.85 and re.fullmatch(r"[А-Яа-яЁё]+(?:-[А-Яа-яЁё]+)*", text)
+    }
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _reread_marriage_day(ocr: Any, page: Any, bounds: tuple[int, int, int, int]) -> int | None:
+    candidates = {
+        int(match[1])
+        for text, score in _reread_crop(ocr, page, bounds, (2, 3))
+        if score >= 0.85 and (match := DAY.fullmatch(text))
+    }
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _reread_crop(
+    ocr: Any, page: Any, bounds: tuple[int, int, int, int], scales: tuple[int, ...]
+) -> list[tuple[str, float]]:
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    pixels = page.get("doc_preprocessor_res", {}).get("output_img")
+    if not isinstance(pixels, np.ndarray) or pixels.ndim not in (2, 3):
+        return []
+
+    left, top, right, bottom = bounds
+    left, top = max(0, left), max(0, top)
+    right, bottom = min(pixels.shape[1], right), min(pixels.shape[0], bottom)
     if right <= left or bottom <= top:
-        return None
+        return []
 
     crop = Image.fromarray(pixels[top:bottom, left:right])
     gray = ImageOps.autocontrast(ImageOps.grayscale(crop))
-    enlarged = gray.resize((gray.width * 2, gray.height * 2), Image.Resampling.LANCZOS)
     crops = [
-        np.asarray(ImageOps.expand(variant, border=14, fill="white").convert("RGB"))
-        for variant in (gray, enlarged)
+        np.asarray(ImageOps.expand(
+            gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS),
+            border=14,
+            fill="white",
+        ).convert("RGB"))
+        for scale in scales
     ]
     try:
-        candidates = {
-            text.strip().casefold()
+        return [
+            (text.strip(), float(score))
             for result in ocr.predict(crops)
             for text, score in zip(result.get("rec_texts", []), result.get("rec_scores", []))
-            if score >= 0.85 and re.fullmatch(r"[А-Яа-яЁё]+(?:-[А-Яа-яЁё]+)*", text.strip())
-        }
+        ]
     except Exception:
-        return None
-    return next(iter(candidates)) if len(candidates) == 1 else None
+        return []
 
 
 def _select_document_page(
@@ -271,7 +298,13 @@ def _select_document_page(
             reread_word=reread_word,
         )
     if document_type == "russianMarriageCertificate":
-        return merge_marriage_certificate_pages([_extract_text_blocks(result) for result in results])
+        def reread_day(index: int, bounds: tuple[int, int, int, int]) -> int | None:
+            return _reread_marriage_day(ocr, results[index], bounds) if ocr is not None else None
+
+        return merge_marriage_certificate_pages(
+            [_extract_text_blocks(result) for result in results],
+            reread_day=reread_day,
+        )
 
     return _select_residence_permit_page(results)
 

@@ -75,14 +75,20 @@ def merge_birth_certificate_pages(
     return cast(BirthCertificateData, _merge_pages(pages, "birth", reread_word))
 
 
-def merge_marriage_certificate_pages(pages: list[list[OcrTextBlock]]) -> MarriageCertificateData:
-    return cast(MarriageCertificateData, _merge_pages(pages, "marriage"))
+def merge_marriage_certificate_pages(
+    pages: list[list[OcrTextBlock]],
+    *,
+    reread_day: Callable[[int, tuple[int, int, int, int]], int | None] | None = None,
+) -> MarriageCertificateData:
+    return cast(MarriageCertificateData, _merge_pages(pages, "marriage", reread_day=reread_day))
 
 
 def _merge_pages(
     pages: list[list[OcrTextBlock]],
     kind: str,
     reread_word: Callable[[int, OcrTextBlock], str | None] | None = None,
+    *,
+    reread_day: Callable[[int, tuple[int, int, int, int]], int | None] | None = None,
 ) -> dict[str, str | None]:
     merged: dict[str, str | None] = (
         empty_birth_certificate_data() if kind == "birth" else empty_marriage_certificate_data()
@@ -99,7 +105,8 @@ def _merge_pages(
             reread_on_page = partial(reread_word, index) if reread_word else None
             parsed = parse_birth_certificate_layout(blocks, reread_on_page) or _parse_birth(lines)
         else:
-            parsed = parse_marriage_certificate_layout(blocks) or _parse_marriage(lines)
+            reread_day_on_page = partial(reread_day, index) if reread_day else None
+            parsed = parse_marriage_certificate_layout(blocks, reread_day_on_page) or _parse_marriage(lines)
         for key, value in parsed.items():
             if value is None or key in conflicts:
                 continue
