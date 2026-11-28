@@ -72,7 +72,8 @@ def recognize_document(
                 if supplemental:
                     return merge_internal_passport_pages(pages, supplemental)
 
-    parsed = _select_document_page(results, document_type)
+    with redirect_stdout(sys.stderr):
+        parsed = _select_document_page(results, document_type, ocr)
     if document_type == "russianBirthCertificate" and document_file_path.suffix.lower() != ".pdf":
         with redirect_stdout(sys.stderr):
             birth = _retry_birth_missing_names(ocr, document_file_path, results, cast(BirthCertificateData, parsed))
@@ -147,9 +148,11 @@ def _retry_birth_missing_names(
                 and re.fullmatch(r"[А-ЯЁ][а-яё-]{3,}", block["text"])
                 and block["box"][0] > marker["box"][2] + 60
             ]
-            if len(surname_blocks) == 1:
+            if len(surname_blocks) == 1 and parsed[f"{prefix}Surname"] is None:
                 parsed[f"{prefix}Surname"] = surname_blocks[0]["text"]
-            parsed[f"{prefix}GivenName"], parsed[f"{prefix}Patronymic"] = full_names.pop().split()
+            given_name, patronymic = full_names.pop().split()
+            parsed[f"{prefix}GivenName"] = parsed[f"{prefix}GivenName"] or given_name
+            parsed[f"{prefix}Patronymic"] = parsed[f"{prefix}Patronymic"] or patronymic
     except Exception:
         return parsed
     return parsed
@@ -211,15 +214,62 @@ def _retry_birth_mother_surname(
     return parsed
 
 
+def _reread_birth_word(ocr: Any, page: Any, block: OcrTextBlock) -> str | None:
+    """Re-reads a word in the same raster and coordinates used by the first OCR pass."""
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    pixels = page.get("doc_preprocessor_res", {}).get("output_img")
+    if not isinstance(pixels, np.ndarray) or pixels.ndim not in (2, 3):
+        return None
+
+    left, top, right, bottom = block["box"]
+    height = bottom - top
+    if height <= 0 or right <= left:
+        return None
+    side_padding = 2 * round(height * 0.2)
+    # Trim the lower edge to avoid including the printed annotation below the value.
+    left = max(0, left - side_padding)
+    top = max(0, top - round(height * 0.16))
+    right = min(pixels.shape[1], right + side_padding + round(height * 0.08))
+    bottom = min(pixels.shape[0], bottom - round(height * 0.24))
+    if right <= left or bottom <= top:
+        return None
+
+    crop = Image.fromarray(pixels[top:bottom, left:right])
+    gray = ImageOps.autocontrast(ImageOps.grayscale(crop))
+    enlarged = gray.resize((gray.width * 2, gray.height * 2), Image.Resampling.LANCZOS)
+    crops = [
+        np.asarray(ImageOps.expand(variant, border=14, fill="white").convert("RGB"))
+        for variant in (gray, enlarged)
+    ]
+    try:
+        candidates = {
+            text.strip().casefold()
+            for result in ocr.predict(crops)
+            for text, score in zip(result.get("rec_texts", []), result.get("rec_scores", []))
+            if score >= 0.85 and re.fullmatch(r"[А-Яа-яЁё]+(?:-[А-Яа-яЁё]+)*", text.strip())
+        }
+    except Exception:
+        return None
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
 def _select_document_page(
-    results: Any, document_type: DocumentType
+    results: list[Any], document_type: DocumentType, ocr: Any = None
 ) -> PassportData | InternalPassportData | ResidencePermitData | BirthCertificateData | MarriageCertificateData:
     if document_type == "passport":
         return _select_passport_page(results)
     if document_type == "russianInternalPassport":
         return _select_internal_passport_pages(results)
     if document_type == "russianBirthCertificate":
-        return merge_birth_certificate_pages([_extract_text_blocks(result) for result in results])
+        def reread_word(index: int, block: OcrTextBlock) -> str | None:
+            return _reread_birth_word(ocr, results[index], block) if ocr is not None else None
+
+        return merge_birth_certificate_pages(
+            [_extract_text_blocks(result) for result in results],
+            reread_word=reread_word,
+        )
     if document_type == "russianMarriageCertificate":
         return merge_marriage_certificate_pages([_extract_text_blocks(result) for result in results])
 

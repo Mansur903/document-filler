@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
+from functools import partial
 import re
 from typing import cast
 
@@ -65,30 +67,39 @@ def empty_marriage_certificate_data() -> MarriageCertificateData:
     })
 
 
-def merge_birth_certificate_pages(pages: list[list[OcrTextBlock]]) -> BirthCertificateData:
-    return cast(BirthCertificateData, _merge_pages(pages, "birth"))
+def merge_birth_certificate_pages(
+    pages: list[list[OcrTextBlock]],
+    *,
+    reread_word: Callable[[int, OcrTextBlock], str | None] | None = None,
+) -> BirthCertificateData:
+    return cast(BirthCertificateData, _merge_pages(pages, "birth", reread_word))
 
 
 def merge_marriage_certificate_pages(pages: list[list[OcrTextBlock]]) -> MarriageCertificateData:
     return cast(MarriageCertificateData, _merge_pages(pages, "marriage"))
 
 
-def _merge_pages(pages: list[list[OcrTextBlock]], kind: str) -> dict[str, str | None]:
+def _merge_pages(
+    pages: list[list[OcrTextBlock]],
+    kind: str,
+    reread_word: Callable[[int, OcrTextBlock], str | None] | None = None,
+) -> dict[str, str | None]:
     merged: dict[str, str | None] = (
         empty_birth_certificate_data() if kind == "birth" else empty_marriage_certificate_data()
     )
     found = False
     conflicts: set[str] = set()
 
-    for blocks in pages:
+    for index, blocks in enumerate(pages):
         lines = _ordered_lines(blocks)
         if not _has_anchors(lines, kind):
             continue
         found = True
-        parsed = (
-            parse_birth_certificate_layout(blocks) or _parse_birth(lines)
-            if kind == "birth" else parse_marriage_certificate_layout(blocks) or _parse_marriage(lines)
-        )
+        if kind == "birth":
+            reread_on_page = partial(reread_word, index) if reread_word else None
+            parsed = parse_birth_certificate_layout(blocks, reread_on_page) or _parse_birth(lines)
+        else:
+            parsed = parse_marriage_certificate_layout(blocks) or _parse_marriage(lines)
         for key, value in parsed.items():
             if value is None or key in conflicts:
                 continue

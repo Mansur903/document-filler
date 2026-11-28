@@ -2,15 +2,16 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+import numpy as np
 from PIL import Image
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from certificate_parser import merge_birth_certificate_pages
-from recognize_passport import _retry_birth_missing_names, _retry_birth_mother_surname
+from recognize_passport import _retry_birth_missing_names, _retry_birth_mother_surname, recognize_document
 
 
 def block(text: str, x: int, y: int, width: int = 220, height: int = 28) -> dict[str, object]:
@@ -101,6 +102,76 @@ class BirthCertificateLayoutTest(unittest.TestCase):
         self.assertEqual(data["birthCertificateFatherNationality"], "татарин")
         self.assertEqual(data["birthCertificateMotherNationality"], "русская")
         self.assertEqual(data["birthCertificateIssueDate"], "2014-01-12")
+
+    def test_keeps_readable_parent_fields_when_surnames_are_misread(self) -> None:
+        blocks = certificate_blocks()
+        for item in blocks:
+            item["text"] = {
+                "Соколов": "Coкoлoв",
+                "околова": "Coкoлoвa",
+                "гражданин России": "Российская Федерация",
+                "гражданка России": "Республика Казахстан",
+            }.get(item["text"], item["text"])
+        blocks.extend([
+            block("(гражданство)", 640, 850, 150, 15),
+            block("24", 330, 867, 35),
+            block("ноября", 420, 867, 85),
+            block("1984 г.", 540, 867, 100),
+            block("татарин", 690, 868, 120),
+            block("(нацнональность по желанию отца)", 650, 892, 290, 15),
+            block("(гражданство)", 630, 995, 150, 16),
+            block("8", 330, 1010, 35),
+            block("мая", 420, 1010, 85),
+            block("1987 р.", 540, 1010, 100),
+            block("казашка", 680, 1010, 120),
+        ])
+
+        data = merge_birth_certificate_pages([blocks])
+        for role, name, patronymic, born, country, nationality in (
+            ("Father", "Павел", "Иванович", "1984-11-24", "Российская Федерация", "татарин"),
+            ("Mother", "Елена", "Сергеевна", "1987-05-08", "Республика Казахстан", "казашка"),
+        ):
+            prefix = f"birthCertificate{role}"
+            self.assertIsNone(data[f"{prefix}Surname"])
+            self.assertEqual(data[f"{prefix}GivenName"], name)
+            self.assertEqual(data[f"{prefix}Patronymic"], patronymic)
+            self.assertEqual(data[f"{prefix}DateOfBirth"], born)
+            self.assertEqual(data[f"{prefix}Citizenship"], country)
+            self.assertEqual(data[f"{prefix}Nationality"], nationality)
+
+        blocks.append(block("25", 372, 867, 35))
+        ambiguous = merge_birth_certificate_pages([blocks])
+        self.assertIsNone(ambiguous["birthCertificateFatherDateOfBirth"])
+        self.assertEqual(ambiguous["birthCertificateMotherDateOfBirth"], "1987-05-08")
+
+    def test_retries_pdf_surnames_on_their_own_page_and_rejects_conflicting_reads(self) -> None:
+        blocks = certificate_blocks()
+        next(item for item in blocks if item["text"] == "Соколов")["text"] = "Coкoлoв"
+        next(item for item in blocks if item["text"] == "околова")["text"] = "Coкoлoвa"
+        page = {
+            "rec_texts": [item["text"] for item in blocks],
+            "rec_boxes": [item["box"] for item in blocks],
+            "doc_preprocessor_res": {"output_img": np.full((1500, 1300, 3), 240, dtype=np.uint8)},
+        }
+        unrelated_page = {
+            "rec_texts": ["Другая страница"],
+            "rec_boxes": [(10, 10, 200, 30)],
+        }
+        ocr = Mock()
+        ocr.predict.side_effect = [
+            [unrelated_page, page],
+            [{"rec_texts": ["Соколов"], "rec_scores": [0.95]}],
+            [
+                {"rec_texts": ["Соколова"], "rec_scores": [0.9]},
+                {"rec_texts": ["Сокулова"], "rec_scores": [0.92]},
+            ],
+        ]
+        with patch.dict(sys.modules, {"paddleocr": Mock(PaddleOCR=Mock(return_value=ocr))}):
+            data = recognize_document(Path("certificate.pdf"), "russianBirthCertificate")
+
+        self.assertEqual(data["birthCertificateFatherSurname"], "Соколов")
+        self.assertIsNone(data["birthCertificateMotherSurname"])
+        self.assertEqual(data["birthCertificateMotherGivenName"], "Елена")
 
     def test_retries_mixed_script_names_from_their_own_crops(self) -> None:
         blocks = certificate_blocks()

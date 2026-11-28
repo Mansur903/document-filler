@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
 import re
 from typing import cast
@@ -18,11 +19,16 @@ MONTHS = {
 VISUAL_DATE = re.compile(r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?!\d)")
 PERSON_NAME = re.compile(r"[А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+){1,2}", re.IGNORECASE)
 SURNAME = re.compile(r"[А-ЯЁ][а-яё-]+", re.IGNORECASE)
+OCR_WORD = re.compile(r"[А-ЯЁа-яёA-Za-z]+(?:-[А-ЯЁа-яёA-Za-z]+)*")
+COUNTRY_NAME = re.compile(r"[А-ЯЁа-яё]+(?:[ -][А-ЯЁа-яё]+)*")
 SERIES_NUMBER = re.compile(r"\b([IVX]{1,4}-[А-ЯA-Z]{2,4})\s*(?:№|N|NO|NО)\s*(\d{4,10})\b", re.IGNORECASE)
 LOOKALIKES = str.maketrans({"A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К", "M": "М", "O": "О", "P": "Р", "T": "Т", "X": "Х", "Y": "У"})
 
 
-def parse_birth_certificate_layout(blocks: list[OcrTextBlock]) -> BirthCertificateData | None:
+def parse_birth_certificate_layout(
+    blocks: list[OcrTextBlock],
+    reread_word: Callable[[OcrTextBlock], str | None] | None = None,
+) -> BirthCertificateData | None:
     """Parses values placed above their small printed labels on a certificate blank."""
     if not _find(blocks, r"РОДИЛ") or not _find(blocks, r"МЕСТО\s+ГОСУДАРСТВЕННОЙ\s+РЕГИСТРАЦИИ"):
         return None
@@ -43,11 +49,6 @@ def parse_birth_certificate_layout(blocks: list[OcrTextBlock]) -> BirthCertifica
     birth_date_block = next((block for block in _near(blocks, _mid_y(birth_marker), 45) if VISUAL_DATE.search(block["text"])), None)
     child_end = _mid_y(birth_date_block) - 8 if birth_date_block else _mid_y(birth_marker)
     child_name = _person_name(blocks, _mid_y(title), child_end, minimum_height)
-
-    father_citizenship = _citizenship_block(blocks, _mid_y(father_marker), _mid_y(mother_marker))
-    mother_citizenship = _citizenship_block(blocks, _mid_y(mother_marker), _mid_y(registration_marker))
-    father_name = _person_name(blocks, _mid_y(father_marker) - 30, _mid_y(father_citizenship) if father_citizenship else _mid_y(mother_marker), minimum_height)
-    mother_name = _person_name(blocks, _mid_y(mother_marker) - 30, _mid_y(mother_citizenship) if mother_citizenship else _mid_y(registration_marker), minimum_height)
 
     record_row_y = _mid_y(record_marker) - 35
     issue_row_y = _mid_y(issue_marker) - 12
@@ -70,16 +71,17 @@ def parse_birth_certificate_layout(blocks: list[OcrTextBlock]) -> BirthCertifica
     series, number = _series_number(blocks)
 
     values: dict[str, str | None] = {key: None for key in BirthCertificateData.__annotations__}
-    for role, name in (("Child", child_name), ("Father", father_name), ("Mother", mother_name)):
-        for part, value in zip(("Surname", "GivenName", "Patronymic"), name):
-            values[f"birthCertificate{role}{part}"] = value
+    for part, value in zip(("Surname", "GivenName", "Patronymic"), child_name):
+        values[f"birthCertificateChild{part}"] = value
+    for role, marker, end in (
+        ("Father", father_marker, mother_marker),
+        ("Mother", mother_marker, registration_marker),
+    ):
+        for key, value in _parent_fields(blocks, marker, end, reread_word).items():
+            values[f"birthCertificate{role}{key}"] = value
     values.update({
         "birthCertificateChildDateOfBirth": birth_date,
         "birthCertificateChildPlaceOfBirth": ", ".join(value.rstrip(", ") for value in place_values) or None,
-        "birthCertificateFatherCitizenship": _citizenship(father_citizenship),
-        "birthCertificateMotherCitizenship": _citizenship(mother_citizenship),
-        "birthCertificateFatherNationality": _nationality(blocks, father_citizenship, mother_marker),
-        "birthCertificateMotherNationality": _nationality(blocks, mother_citizenship, registration_marker),
         "birthCertificateRegistrationDate": _split_date(_near(blocks, record_row_y, 35)),
         "birthCertificateRecordNumber": record_number,
         "birthCertificateRegistryOffice": " ".join(registration_values) or None,
@@ -97,6 +99,10 @@ def _find(blocks: list[OcrTextBlock], pattern: str) -> OcrTextBlock | None:
 
 def _mid_y(block: OcrTextBlock) -> float:
     return (block["box"][1] + block["box"][3]) / 2
+
+
+def _height(block: OcrTextBlock) -> int:
+    return block["box"][3] - block["box"][1]
 
 
 def _near(blocks: list[OcrTextBlock], y: float, distance: float) -> list[OcrTextBlock]:
@@ -137,7 +143,7 @@ def _split_date(blocks: list[OcrTextBlock]) -> str | None:
     years = {
         int(match.group(1))
         for block in blocks
-        if (match := re.fullmatch(r"((?:19|20)\d{2})\s*[гr]?[.]?", block["text"].strip(), re.IGNORECASE))
+        if (match := re.fullmatch(r"((?:19|20)\d{2})\s*[гrрp]?\s*\.?", block["text"].strip(), re.IGNORECASE))
     }
     days = {int(block["text"]) for block in blocks if re.fullmatch(r"\d{1,2}", block["text"].strip())}
     days.update(
@@ -154,8 +160,97 @@ def _split_date(blocks: list[OcrTextBlock]) -> str | None:
         return None
 
 
-def _citizenship_block(blocks: list[OcrTextBlock], top: float, bottom: float) -> OcrTextBlock | None:
-    return next((block for block in sorted(blocks, key=_mid_y) if top < _mid_y(block) < bottom and re.match(r"^граждан(?:ин|ка)\s+", block["text"], re.IGNORECASE)), None)
+def _parent_fields(
+    blocks: list[OcrTextBlock],
+    marker: OcrTextBlock,
+    end: OcrTextBlock,
+    reread_word: Callable[[OcrTextBlock], str | None] | None,
+) -> dict[str, str | None]:
+    marker_y = _mid_y(marker)
+    row_height = _height(marker)
+    section = [block for block in blocks if marker_y < _mid_y(block) < _mid_y(end)]
+
+    citizenship = _unique_block([
+        block for block in section if re.match(r"^граждан(?:ин|ка)\s+", block["text"], re.IGNORECASE)
+    ]) or _value_above_label(section, r"^\(?\s*ГРАЖДАНСТВО\b", COUNTRY_NAME)
+    nationality = _value_above_label(section, r"^\(?\s*НАЦ", OCR_WORD)
+
+    surname = _unique_block([
+        block for block in blocks
+        if abs(_mid_y(block) - marker_y) <= row_height * 0.65
+        and block["box"][0] >= marker["box"][2]
+        and _height(block) >= row_height * 0.6
+        and OCR_WORD.fullmatch(block["text"].strip())
+        and block["text"].strip().casefold() != "фамилия"
+    ])
+    name_bottom = marker_y + row_height * 2.3
+    if citizenship:
+        name_bottom = min(name_bottom, _mid_y(citizenship))
+    names = {
+        tuple(text.split())
+        for block in section
+        if marker_y + row_height * 0.65 < _mid_y(block) < name_bottom
+        and block["box"][0] >= marker["box"][2]
+        and _height(block) >= row_height * 0.5
+        and (text := block["text"].strip())
+        and PERSON_NAME.fullmatch(text)
+        and len(text.split()) == 2
+        and not text.casefold().startswith(("имя ", "граждан"))
+    }
+    given_name, patronymic = next(iter(names)) if len(names) == 1 else (None, None)
+    surname_value = _read_cyrillic_word(surname, reread_word)
+    nationality_value = _read_cyrillic_word(nationality, reread_word)
+    return {
+        "Surname": surname_value.capitalize() if surname_value else None,
+        "GivenName": given_name,
+        "Patronymic": patronymic,
+        "DateOfBirth": _parent_birth_date(section),
+        "Citizenship": _citizenship(citizenship),
+        "Nationality": nationality_value.lower() if nationality_value else None,
+    }
+
+
+def _unique_block(blocks: list[OcrTextBlock]) -> OcrTextBlock | None:
+    return blocks[0] if len(blocks) == 1 else None
+
+
+def _value_above_label(
+    section: list[OcrTextBlock], pattern: str, value_pattern: re.Pattern[str]
+) -> OcrTextBlock | None:
+    label = _find(section, pattern)
+    if label is None:
+        return None
+    left, _, right, _ = label["box"]
+    return _unique_block([
+        block for block in section
+        if 0 < _mid_y(label) - _mid_y(block) <= _height(label) * 1.6
+        and left <= (block["box"][0] + block["box"][2]) / 2 <= right
+        and value_pattern.fullmatch(block["text"].strip())
+    ])
+
+
+def _read_cyrillic_word(
+    block: OcrTextBlock | None,
+    reread_word: Callable[[OcrTextBlock], str | None] | None,
+) -> str | None:
+    if block is None:
+        return None
+    text = block["text"].strip()
+    if SURNAME.fullmatch(text):
+        return text
+    return reread_word(block) if reread_word else None
+
+
+def _parent_birth_date(section: list[OcrTextBlock]) -> str | None:
+    dates = set()
+    for block in section:
+        parsed = _visual_date([block])
+        if block["text"].strip().casefold() in MONTHS:
+            row = _near(section, _mid_y(block), max(5, _height(block) / 2))
+            parsed = _split_date(row)
+        if parsed:
+            dates.add(parsed)
+    return next(iter(dates)) if len(dates) == 1 else None
 
 
 def _citizenship(block: OcrTextBlock | None) -> str | None:
@@ -167,27 +262,6 @@ def _citizenship(block: OcrTextBlock | None) -> str | None:
     if re.fullmatch(r"российск\w+\s+федерац\w+", value.lower()):
         return "Российская Федерация"
     return value or None
-
-
-def _nationality(blocks: list[OcrTextBlock], citizenship: OcrTextBlock | None, next_marker: OcrTextBlock) -> str | None:
-    if citizenship is None:
-        return None
-    label = next(
-        (block for block in sorted(blocks, key=_mid_y)
-         if _mid_y(citizenship) < _mid_y(block) < _mid_y(next_marker)
-         and block["text"].lower().startswith("нац")),
-        None,
-    )
-    if label is None:
-        return None
-    candidates = {
-        block["text"].strip().lower()
-        for block in blocks
-        if _mid_y(citizenship) < _mid_y(block) < _mid_y(label)
-        and re.fullmatch(r"[а-яё-]{4,}", block["text"].strip(), re.IGNORECASE)
-        and not block["text"].lower().startswith(("гражд", "нац"))
-    }
-    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def _number_next_to_record(blocks: list[OcrTextBlock], marker: OcrTextBlock) -> str | None:
