@@ -92,6 +92,22 @@ class MrzParserAuthorityTest(unittest.TestCase):
         self.assertIsNone(data["authority"])
         self.assertEqual(data["surname"], "Ivanov")
 
+    def test_preserves_mixed_script_mrz_and_recovers_visual_values_without_labels(self) -> None:
+        mrz = passport_mrz_blocks()
+        mrz[0]["text"] = "P<RUSBEЛOV<<IVAN".ljust(44, "<")
+        data = parse_passport_data([
+            block("01.01.1990", (100, 100, 180, 120)),
+            block("ОМCК / RUSSIА", (220, 125, 355, 145)),
+            block("01.01.2020", (100, 150, 180, 170)),
+            block("МBД55005", (400, 150, 470, 170)),
+            block("01.01.2030", (100, 200, 180, 220)),
+            *mrz,
+        ])
+        self.assertEqual(data["surname"], "Belov")
+        self.assertEqual(data["dateOfIssue"], "2020-01-01")
+        self.assertEqual(data["authority"], "МВД 55005")
+        self.assertEqual(data["placeOfBirth"], "ОМСК / RUSSIA")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,17 +17,20 @@ MONTHS = {
     )
 }
 VISUAL_DATE = re.compile(r"(?<!\d)(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?!\d)")
+WRITTEN_DATE = re.compile(rf"(?<!\d)(\d{{1,2}})\s+({'|'.join(MONTHS)})\s+(\d{{4}})(?!\d)", re.IGNORECASE)
 PERSON_NAME = re.compile(r"[А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+){1,2}", re.IGNORECASE)
 SURNAME = re.compile(r"[А-ЯЁ][а-яё-]+", re.IGNORECASE)
 OCR_WORD = re.compile(r"[А-ЯЁа-яёA-Za-z]+(?:-[А-ЯЁа-яёA-Za-z]+)*")
 COUNTRY_NAME = re.compile(r"[А-ЯЁа-яё]+(?:[ -][А-ЯЁа-яё]+)*")
-SERIES_NUMBER = re.compile(r"\b([IVX]{1,4}-[А-ЯA-Z]{2,4})\s*(?:№|N|NO|NО)\s*(\d{4,10})\b", re.IGNORECASE)
+SERIES_NUMBER = re.compile(r"\b([IVX]{1,4})[-–.]([А-ЯA-Z]{2,4})\s*(?:№|N|NO|NО)\s*(\d{4,10})\b", re.IGNORECASE)
+COMPACT_SERIES_NUMBER = re.compile(r"\b([IVX]{1,4})([А-ЯA-Z]{2})\s+(?:№|N|NO|NО)\s*(\d{6})\b", re.IGNORECASE)
 LOOKALIKES = str.maketrans({"A": "А", "B": "В", "C": "С", "E": "Е", "H": "Н", "K": "К", "M": "М", "O": "О", "P": "Р", "T": "Т", "X": "Х", "Y": "У"})
 
 
 def parse_birth_certificate_layout(
     blocks: list[OcrTextBlock],
     reread_word: Callable[[OcrTextBlock], str | None] | None = None,
+    reread_registry_line: Callable[[OcrTextBlock], str | None] | None = None,
 ) -> BirthCertificateData | None:
     """Parses values placed above their small printed labels on a certificate blank."""
     if not _find(blocks, r"РОДИЛ") or not _find(blocks, r"МЕСТО\s+ГОСУДАРСТВЕННОЙ\s+РЕГИСТРАЦИИ"):
@@ -40,13 +43,14 @@ def parse_birth_certificate_layout(
     father_marker = _find(blocks, r"^ОТЕЦ$")
     mother_marker = _find(blocks, r"^МАТЬ$")
     registration_marker = _find(blocks, r"МЕСТО\s+ГОСУДАРСТВЕННОЙ\s+РЕГИСТРАЦИИ")
-    issue_marker = _find(blocks, r"ВЫДАЧИ")
+    issue_marker = _find(blocks, r"^(?:ДАТА\s+)?ВЫДАЧИ\b")
+    issue_place = _find(blocks, r"^МЕСТО\s+ВЫДАЧИ")
     if not all((title, birth_marker, place_marker, record_marker, father_marker, mother_marker, registration_marker, issue_marker)):
         return None
 
     minimum_height = max(8, (title["box"][3] - title["box"][1]) * 0.45)
     birth_date = _visual_date(_near(blocks, _mid_y(birth_marker), 45))
-    birth_date_block = next((block for block in _near(blocks, _mid_y(birth_marker), 45) if VISUAL_DATE.search(block["text"])), None)
+    birth_date_block = next((block for block in _near(blocks, _mid_y(birth_marker), 45) if _visual_date([block])), None)
     child_end = _mid_y(birth_date_block) - 8 if birth_date_block else _mid_y(birth_marker)
     child_name = _person_name(blocks, _mid_y(title), child_end, minimum_height)
 
@@ -60,11 +64,15 @@ def parse_birth_certificate_layout(
         and block is not place_marker
     ]
     registration_values = [
-        block["text"].strip()
+        _registry_line(block, reread_registry_line)
         for block in sorted(blocks, key=_mid_y)
-        if _mid_y(registration_marker) - 30 <= _mid_y(block) < _mid_y(issue_marker) - 20
+        if _mid_y(registration_marker) - 30 <= _mid_y(block)
+        < (issue_place["box"][1] if issue_place else _mid_y(issue_marker) - 20)
         and block is not registration_marker
-        and not re.search(r"^НАЦ|ВЫДАЧИ|ВНОС|НАИМЕНОВАНИЕ", block["text"].upper())
+        and not re.search(
+            r"^\(|^НАЦ|ВЫДАЧИ|ВНОС|НАИМЕНОВАНИЕ|^ГОСУДАРСТВЕННАЯ\s*РЕГ[ИН]СТРАЦ",
+            block["text"].strip().upper(),
+        )
         and len(block["text"].strip()) > 12
     ]
     record_number = _number_next_to_record(blocks, record_marker)
@@ -105,6 +113,23 @@ def _height(block: OcrTextBlock) -> int:
     return block["box"][3] - block["box"][1]
 
 
+def registry_district_line(value: str, original: str) -> str | None:
+    """Restores spacing in a reread district and city line without guessing the city."""
+    match = re.fullmatch(r"([А-ЯЁа-яё-]+?)\s*ра[йи]ону\s*г\.?\s*([А-ЯЁа-яё-]+)", value.strip(), re.IGNORECASE)
+    if not match or not original.casefold().startswith(match[1].casefold()):
+        return None
+    return f"{match[1]} району г. {match[2]}"
+
+
+def _registry_line(
+    block: OcrTextBlock, reread: Callable[[OcrTextBlock], str | None] | None,
+) -> str:
+    value = re.sub(r"^\d{6,10}[,\s]+", "", block["text"].strip())
+    if reread and re.search(r"[А-ЯЁа-яё]{4,}ра[йи]ону[А-ЯЁа-яё]{3,}", value, re.IGNORECASE):
+        value = reread(block) or value
+    return re.sub(r"\bПосольств[ао]\s+Россн[ии]", "Посольства России", value, flags=re.IGNORECASE)
+
+
 def _near(blocks: list[OcrTextBlock], y: float, distance: float) -> list[OcrTextBlock]:
     return [block for block in blocks if abs(_mid_y(block) - y) <= distance]
 
@@ -130,12 +155,16 @@ def _person_name(blocks: list[OcrTextBlock], top: float, bottom: float, minimum_
 
 def _visual_date(blocks: list[OcrTextBlock]) -> str | None:
     for block in blocks:
-        match = VISUAL_DATE.search(block["text"])
-        if match:
-            try:
-                return date(int(match.group(3)), int(match.group(2)), int(match.group(1))).isoformat()
-            except ValueError:
-                return None
+        if match := VISUAL_DATE.search(block["text"]):
+            month = int(match[2])
+        elif match := WRITTEN_DATE.search(block["text"]):
+            month = MONTHS[match[2].casefold()]
+        else:
+            continue
+        try:
+            return date(int(match[3]), month, int(match[1])).isoformat()
+        except ValueError:
+            return None
     return None
 
 
@@ -145,7 +174,12 @@ def _split_date(blocks: list[OcrTextBlock]) -> str | None:
         for block in blocks
         if (match := re.fullmatch(r"((?:19|20)\d{2})\s*[гrрp]?\s*\.?", block["text"].strip(), re.IGNORECASE))
     }
-    days = {int(block["text"]) for block in blocks if re.fullmatch(r"\d{1,2}", block["text"].strip())}
+    month_blocks = [block for block in blocks if block["text"].strip().casefold() in MONTHS]
+    min_day_height = max((_height(block) * 0.65 for block in month_blocks), default=0)
+    days = {
+        int(block["text"]) for block in blocks
+        if _height(block) >= min_day_height and re.fullmatch(r"\d{1,2}", block["text"].strip())
+    }
     days.update(
         int(match.group(1))
         for block in blocks
@@ -224,7 +258,7 @@ def _value_above_label(
     return _unique_block([
         block for block in section
         if 0 < _mid_y(label) - _mid_y(block) <= _height(label) * 1.6
-        and left <= (block["box"][0] + block["box"][2]) / 2 <= right
+        and block["box"][0] < right and block["box"][2] > left
         and value_pattern.fullmatch(block["text"].strip())
     ])
 
@@ -268,15 +302,14 @@ def _number_next_to_record(blocks: list[OcrTextBlock], marker: OcrTextBlock) -> 
     numbers = [
         block["text"].strip()
         for block in _near(blocks, _mid_y(marker), 30)
-        if block["box"][0] >= marker["box"][2] and re.fullmatch(r"\d{1,6}", block["text"].strip())
+        if block["box"][0] >= marker["box"][2] and re.fullmatch(r"\d{1,25}", block["text"].strip())
     ]
     return numbers[0] if len(numbers) == 1 else None
 
 
 def _series_number(blocks: list[OcrTextBlock]) -> tuple[str | None, str | None]:
     for block in sorted(blocks, key=_mid_y, reverse=True):
-        match = SERIES_NUMBER.search(block["text"])
+        match = SERIES_NUMBER.search(block["text"]) or COMPACT_SERIES_NUMBER.search(block["text"])
         if match:
-            roman, suffix = match.group(1).upper().split("-", 1)
-            return f"{roman}-{suffix.translate(LOOKALIKES)}", match.group(2)
+            return f"{match[1].upper()}-{match[2].upper().translate(LOOKALIKES)}", match[3]
     return None, None

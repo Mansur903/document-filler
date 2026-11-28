@@ -16,6 +16,11 @@ _NUMERIC_OCR_CORRECTIONS = str.maketrans(
     {"B": "8", "D": "0", "I": "1", "L": "1", "O": "0", "Q": "0", "S": "5", "Z": "2"}
 )
 _RUSSIAN_PASSPORT_PREFIX = "P<RUS"
+_MRZ_LOOKALIKES = str.maketrans("АВЕКЛМНОРСТУХ", "ABEKLMHOPCTYX")
+_CYRILLIC_LOOKALIKES = str.maketrans("ABCEHKMOPTXY", "АВСЕНКМОРТХУ")
+_PLACE_LABEL = re.compile(r"[A-ZА-ЯІ]{3,8}\s*OF\s*BIRTH", re.IGNORECASE)
+_ISSUE_LABEL = re.compile(r"DATE\s*OF\s*ISS?UE", re.IGNORECASE)
+_TYPED_AUTHORITY = re.compile(r"([МM][ВB][ДD]|МИД\s+РОССИ[ИЙ]|ФМС)\s*(\d{3,7})", re.IGNORECASE)
 _AUTHORITY_LABEL_PATTERN = re.compile(
     r"AUTHORITY|ОРГАН\s*,?\s*ВЫДАВШИЙ\s*ДОКУМЕНТ", re.IGNORECASE
 )
@@ -45,24 +50,26 @@ def parse_passport_data(
     line_one, line_two = mrz_lines
     surname, given_name = _parse_names(line_one)
     reference_date = today or date.today()
+    birth_date = _parse_date(line_two[13:19], line_two[19], reference_date, True)
+    expiry = _parse_date(line_two[21:27], line_two[27], reference_date, False)
 
     return {
         "authority": _parse_authority(ocr_blocks),
         "currentNationality": _parse_country_code(line_two[10:13]),
-        "dateOfBirth": _parse_date(line_two[13:19], line_two[19], reference_date, True),
-        "dateOfIssue": _parse_date_of_issue(ocr_blocks),
+        "dateOfBirth": birth_date,
+        "dateOfIssue": _parse_date_of_issue(ocr_blocks, birth_date, expiry),
         "givenName": given_name,
         "issuedByCountry": "RUS",
         "numberOfTravelDocument": _parse_document_number(line_two),
         "placeOfBirth": _parse_place_of_birth(ocr_blocks),
         "sex": line_two[20] if line_two[20] in {"F", "M"} else None,
         "surname": surname,
-        "validUntil": _parse_date(line_two[21:27], line_two[27], reference_date, False),
+        "validUntil": expiry,
     }
 
 
 def normalize_mrz_line(value: str) -> str:
-    normalized = value.upper().strip().replace(" ", "<")
+    normalized = value.upper().translate(_MRZ_LOOKALIKES).strip().replace(" ", "<")
     if normalized.startswith("N<RUS"):
         normalized = f"P{normalized[1:]}"
 
@@ -150,45 +157,61 @@ def _parse_date(
 
 def _parse_place_of_birth(ocr_blocks: list[OcrTextBlock]) -> str | None:
     for label in ocr_blocks:
-        if "PLACEOFBIRTH" not in _compact_text(label["text"]):
+        match = _PLACE_LABEL.search(label["text"])
+        if match is None or _compact_text(match.group()).startswith("DATE"):
             continue
+        candidates = (label["text"][match.end():], *_find_values_below_label(label, ocr_blocks))
+        for candidate in candidates:
+            if place := _normalize_birth_place(candidate):
+                return place
+        if _compact_text(match.group().upper().translate(_MRZ_LOOKALIKES)) == "PLACEOFBIRTH":
+            for candidate in candidates:
+                if (place := _clean_visual_value(candidate)) and re.fullmatch(r"[А-ЯЁA-Z .,'/-]{2,}", place, re.IGNORECASE):
+                    return place
 
-        inline_value = re.split(
-            r"PLACE\s*OF\s*BIRTH", label["text"], maxsplit=1, flags=re.IGNORECASE
-        )[-1]
-        inline_value = _clean_visual_value(inline_value)
+    places = {place for block in ocr_blocks if (place := _normalize_birth_place(block["text"]))}
+    return next(iter(places)) if len(places) == 1 else None
 
-        if inline_value:
-            return inline_value
 
-        candidate = _find_value_below_label(label, ocr_blocks)
-
-        if candidate:
-            return candidate
-
+def _normalize_birth_place(value: str) -> str | None:
+    place, slash, country = value.upper().strip(" /:-").partition("/")
+    words = place.strip()
+    if not slash or not re.fullmatch(r"[А-ЯЁA-Z .-]{2,}", words):
+        return None
+    suffix = country.strip()
+    if re.fullmatch(r"U[SСC][SСC][RРP]", suffix):
+        return f"{words.translate(_CYRILLIC_LOOKALIKES)} / USSR"
+    if re.fullmatch(r"[RР][UУY][SС][SС][IИ][AА]", suffix):
+        return f"{words.translate(_CYRILLIC_LOOKALIKES)} / RUSSIA"
     return None
 
 
-def _parse_date_of_issue(ocr_blocks: list[OcrTextBlock]) -> str | None:
+def _parse_date_of_issue(
+    ocr_blocks: list[OcrTextBlock], birth_date: str | None, expiry: str | None
+) -> str | None:
     for label in ocr_blocks:
-        if "DATEOFISSUE" not in _compact_text(label["text"]):
+        match = _ISSUE_LABEL.search(label["text"])
+        if match is None:
             continue
+        for candidate in (label["text"][match.end():], *_find_values_below_label(label, ocr_blocks)):
+            if (parsed := _parse_visual_date(candidate)) and (
+                (not birth_date or birth_date <= parsed) and (not expiry or parsed < expiry)
+            ):
+                return parsed
 
-        inline_value = re.split(
-            r"DATE\s*OF\s*ISSUE", label["text"], maxsplit=1, flags=re.IGNORECASE
-        )[-1]
-        parsed_date = _parse_visual_date(inline_value)
+    if not birth_date or not expiry:
+        return None
+    dated = [(block, value) for block in ocr_blocks if (value := _parse_visual_date(block["text"]))]
+    candidates = {
+        value for block, value in dated if birth_date < value < expiry
+        and any(d == birth_date and _same_column(other, block) and other["box"][1] < block["box"][1] for other, d in dated)
+        and any(d == expiry and _same_column(other, block) and other["box"][1] > block["box"][1] for other, d in dated)
+    }
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
-        if parsed_date:
-            return parsed_date
 
-        for candidate in _find_values_below_label(label, ocr_blocks):
-            parsed_date = _parse_visual_date(candidate)
-
-            if parsed_date:
-                return parsed_date
-
-    return None
+def _same_column(first: OcrTextBlock, second: OcrTextBlock) -> bool:
+    return min(first["box"][2], second["box"][2]) > max(first["box"][0], second["box"][0])
 
 
 def _parse_authority(ocr_blocks: list[OcrTextBlock]) -> str | None:
@@ -222,7 +245,11 @@ def _parse_authority(ocr_blocks: list[OcrTextBlock]) -> str | None:
 
         return next(iter(best_values)) if len(best_values) == 1 else None
 
-    return None
+    authorities = {
+        parsed for block in ocr_blocks if _TYPED_AUTHORITY.fullmatch(block["text"].strip())
+        and (parsed := _parse_authority_value(block["text"]))
+    }
+    return next(iter(authorities)) if len(authorities) == 1 else None
 
 
 def _parse_authority_value(value: str) -> str | None:
@@ -231,6 +258,13 @@ def _parse_authority_value(value: str) -> str | None:
     if not cleaned or _parse_visual_date(cleaned):
         return None
 
+    if match := _TYPED_AUTHORITY.fullmatch(cleaned):
+        name = re.sub(r"\s+", " ", match[1].upper())
+        if re.fullmatch(r"[МM][ВB][ДD]", name):
+            name = "МВД"
+        elif name.startswith("МИД "):
+            name = "МИД РОССИИ"
+        return f"{name} {match[2]}"
     return cleaned if sum(character.isalpha() for character in cleaned) >= 2 else None
 
 
@@ -272,13 +306,6 @@ def _parse_visual_date(value: str) -> str | None:
         return date(year, month, day).isoformat()
     except ValueError:
         return None
-
-
-def _find_value_below_label(
-    label: OcrTextBlock, ocr_blocks: list[OcrTextBlock]
-) -> str | None:
-    candidates = _find_values_below_label(label, ocr_blocks)
-    return candidates[0] if candidates else None
 
 
 def _find_values_below_label(

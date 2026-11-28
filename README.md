@@ -51,6 +51,14 @@ The OCR models are downloaded to the local PaddleX cache on first recognition. R
 
 The document and DOCX template pickers remember their last selected folders independently, including after the application is closed and reopened. Canceling a picker leaves its remembered folder unchanged. If a folder no longer exists, the picker opens in its usual location.
 
+To check local OCR examples against values verified from the source documents, put the files in the document type directories under `ocr-fixtures-local/` and add an `expected.json` file there. The manifest maps each relative fixture path to its expected OCR fields. Use `null` for fields absent from the document.
+
+```powershell
+.\.venv-ocr\Scripts\python.exe ocr\check_fixtures.py
+```
+
+The check prints file and field names only. Git ignores the fixture directory and its manifest.
+
 ## Custom fields
 
 Use **Add field** in the **Custom fields** section to create a text input. Enter a visible label and a template name such as `extraPhone`. Names must start with a Latin letter and contain only Latin letters, digits, or underscores. A name cannot duplicate a built-in or another custom field, regardless of letter case. Use `{extraPhone}` in a DOCX template to insert the current value. Custom fields can be deleted from the same section.

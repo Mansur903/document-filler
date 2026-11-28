@@ -11,6 +11,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from certificate_parser import merge_birth_certificate_pages
+from birth_certificate_layout import registry_district_line
 from recognize_passport import _retry_birth_missing_names, _retry_birth_mother_surname, recognize_document
 
 
@@ -86,6 +87,36 @@ class BirthCertificateLayoutTest(unittest.TestCase):
         data = merge_birth_certificate_pages([blocks])
         self.assertIsNone(data["birthCertificateRegistrationDate"])
         self.assertEqual(data["birthCertificateRecordNumber"], "2345")
+
+    def test_reads_written_birth_date_and_keeps_registration_and_issue_separate(self) -> None:
+        blocks = certificate_blocks()
+        for item in blocks:
+            item["text"] = {
+                "05/01/2014": "5 января 2014 г.",
+                "2345": "110200000000100000123",
+                "III-KB N 123456": "IMH N 123456",
+            }.get(item["text"], item["text"])
+        blocks.extend([
+            block("Место выдачи свидетельства", 315, 1140, 365),
+            block("Орган выдачи свидетельства", 700, 1140, 365),
+        ])
+        data = merge_birth_certificate_pages([blocks])
+        self.assertEqual(data["birthCertificateChildDateOfBirth"], "2014-01-05")
+        self.assertEqual(data["birthCertificateRecordNumber"], "110200000000100000123")
+        self.assertEqual(data["birthCertificateIssueDate"], "2014-01-12")
+        self.assertEqual(data["birthCertificateSeries"], "I-МН")
+        self.assertEqual(data["birthCertificateNumber"], "123456")
+        self.assertNotIn("Орган выдачи", data["birthCertificateRegistryOffice"])
+
+    def test_rereads_overlapping_registry_line_without_replacing_the_district(self) -> None:
+        blocks = certificate_blocks()
+        line = next(item for item in blocks if item["text"] == "по Центральному району г. Тулы")
+        line["text"] = "Центральномураионутулы"
+        read = Mock(side_effect=lambda _, item: registry_district_line("Центральномураионуг.Тулы", item["text"]))
+        data = merge_birth_certificate_pages([blocks], reread_registry_line=read)
+        self.assertTrue(data["birthCertificateRegistryOffice"].endswith("Центральному району г. Тулы"))
+        read.assert_called_once_with(0, line)
+        self.assertIsNone(registry_district_line("Ленинскомураионуг.Тулы", line["text"]))
 
     def test_optional_nationalities_and_inline_issue_day(self) -> None:
         blocks = certificate_blocks()

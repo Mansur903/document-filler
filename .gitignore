@@ -9,6 +9,9 @@
 /out-tsc
 /bazel-out
 
+# Local OCR regression fixtures may contain personal data.
+/ocr-fixtures-local/
+
 # Node
 /node_modules
 npm-debug.log

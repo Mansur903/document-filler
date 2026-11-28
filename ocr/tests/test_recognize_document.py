@@ -213,6 +213,33 @@ class RecognizeDocumentTest(unittest.TestCase):
         })
         self.assertEqual(ocr.predict.call_count, 2)
 
+    def test_enlarges_a_small_permit_image_when_the_numbers_are_read_but_labels_are_missing(self) -> None:
+        import numpy as np
+
+        low_resolution = result(["784000012345678", "103/2025/2/765432"])
+        low_resolution["doc_preprocessor_res"] = {"output_img": np.zeros((250, 400, 3), dtype=np.uint8)}
+        complete = result([
+            "ID Number: 784000012345678",
+            "File: 103/2025/2/765432",
+            "Expiry Date: 25/09/2028",
+            "_Professionll: Engineer",
+            "Employer: Example Company",
+        ])
+        ocr = Mock()
+        ocr.predict.side_effect = [[low_resolution], [complete]]
+        with patch.dict(sys.modules, {"paddleocr": Mock(PaddleOCR=Mock(return_value=ocr))}):
+            data = recognize_document(Path("small-permit.png"), "uaeResidencePermit")
+
+        self.assertEqual(data, {
+            "residencepermitID": "784000012345678",
+            "visaID": "103/2025/2/765432",
+            "visaValidUntil": "2028-09-25",
+            "currentOccupation": "Engineer",
+            "employer": "Example Company",
+        })
+        self.assertEqual(ocr.predict.call_count, 2)
+        self.assertEqual(ocr.predict.call_args.args[0].shape, (750, 1200, 3))
+
     def test_rejects_empty_ocr_result(self) -> None:
         with self.assertRaisesRegex(ValueError, "no document pages"):
             _select_document_page([], "uaeResidencePermit")

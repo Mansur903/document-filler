@@ -234,12 +234,17 @@ def _related_values(
     )
     bottom = min(next_label_y, label_box[3] + height * (max_lines + 1.8))
     values: list[OcrTextBlock] = []
-    inline = LABEL_PATTERNS[key].sub("", _normalize(label["text"]), count=1).strip(" .:-")
+    normalized_label = _normalize(label["text"])
+    inline = ""
+    if match := LABEL_PATTERNS[key].search(normalized_label):
+        inline = normalized_label[match.end():].strip(" .:-")
 
     for block in blocks:
         if _is_label_component(block, labels):
             continue
         x1, y1, _, y2 = block["box"]
+        if key == "placeOfBirth" and y1 < label_box[1] - height / 3:
+            continue
         same_row = y1 <= label_box[3] + height / 2 and y2 >= label_box[1] - height / 2
         below = label_box[3] < y1 < bottom
         if (same_row or below) and x1 >= label_box[0] - height:
@@ -285,7 +290,8 @@ def _parse_multiline(
         if CYRILLIC_PATTERN.search(value) and not any(
             pattern.search(_normalize(value)) for pattern in LABEL_PATTERNS.values()
         ):
-            values.append(" ".join(value.split()).upper())
+            line = " ".join(value.split()).upper().translate(LATIN_LOOKALIKES)
+            values.append(re.sub(r"\bРЕСЛУБЛИКА\b", "РЕСПУБЛИКА", line))
     return " ".join(values) or None
 
 
@@ -307,6 +313,29 @@ def _parse_authority(
         and "РОССИЙСКАЯ ФЕДЕРАЦИЯ" not in _normalize(block["text"])
     ]
     return " ".join(" ".join(value.split()) for value in values).upper() or None
+
+
+def authority_prefix_box(blocks: list[OcrTextBlock]) -> tuple[int, int, int, int] | None:
+    """Locates a missing first line above an issuing-authority continuation."""
+    labels = _find_labels(blocks)
+    label = labels.get("authority")
+    continuation = _parse_authority(labels, blocks)
+    if label is None or not continuation or not re.match(r"^(?:ОБЛАСТИ|КРАЯ|РАЙОНУ)\b", continuation):
+        return None
+    _, top, label_right, bottom = label["box"]
+    height = bottom - top
+    right = max(
+        (
+            block["box"][2] for block in blocks
+            if top <= block["box"][1] <= top + height * 4
+            and CYRILLIC_PATTERN.search(block["text"])
+        ),
+        default=label_right,
+    )
+    return (
+        label_right + height // 2, max(0, top - round(2.2 * height)),
+        right + height, top + height // 4,
+    )
 
 
 def _parse_sex(labels: dict[str, OcrTextBlock], blocks: list[OcrTextBlock]) -> str | None:

@@ -15,7 +15,7 @@ _LABELS = {
         "residencepermitID": r"\b(?:U\s*I\s*D(?:\s*(?:NUMBER|NO)\b\.?|\b)|ID\s+NUMBER\b\.?)",
         "visaID": r"\bFILE(?:\s*(?:NUMBER\b|NO\b\.?)|\b)",
         "visaValidUntil": r"\bEXPIRY\s*DATE[IL1]?\b",
-        "currentOccupation": r"\bPROFESSION[IL1]?\b",
+        "currentOccupation": r"(?<![A-Z])[A_]?PROFESSION(?:[IL1]{1,2}|A)?\b",
         "employer": r"EMPLOYER\b",
     }.items()
 }

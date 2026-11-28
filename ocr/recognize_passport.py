@@ -10,8 +10,9 @@ import sys
 import traceback
 from typing import Any, cast
 
+from birth_certificate_layout import registry_district_line
 from certificate_parser import merge_birth_certificate_pages, merge_marriage_certificate_pages
-from internal_passport_parser import merge_internal_passport_pages, page_anchor_groups
+from internal_passport_parser import authority_prefix_box, merge_internal_passport_pages, page_anchor_groups
 from marriage_certificate_layout import DAY
 from mrz_parser import parse_passport_data
 from ocr_config import (
@@ -71,7 +72,9 @@ def recognize_document(
             return _select_residence_permit_page(results, ocr, document_file_path)
 
         if document_type == "russianInternalPassport":
-            pages = [_extract_text_blocks(result) for result in results]
+            if not results:
+                raise ValueError("OCR returned no document pages.")
+            pages = [_supplement_internal_authority(ocr, result) for result in results]
             parsed = merge_internal_passport_pages(pages)
             if parsed["internalPassportNumber"] is None:
                 supplemental = _read_rotated_side_numbers(
@@ -79,6 +82,7 @@ def recognize_document(
                 )
                 if supplemental:
                     return merge_internal_passport_pages(pages, supplemental)
+            return parsed
 
     with redirect_stdout(sys.stderr):
         parsed = _select_document_page(results, document_type, ocr)
@@ -253,8 +257,35 @@ def _reread_marriage_day(ocr: Any, page: Any, bounds: tuple[int, int, int, int])
     return next(iter(candidates)) if len(candidates) == 1 else None
 
 
+def _reread_birth_registry_line(ocr: Any, page: Any, block: OcrTextBlock) -> str | None:
+    left, top, right, bottom = block["box"]
+    height = bottom - top
+    # Crop out the small printed annotation that overlaps the top of the value.
+    bounds = (left - round(height / 12), top + round(height * 0.3), right + round(height / 6), bottom + round(height * 0.05))
+    candidates = {
+        value for text, score in _reread_crop(ocr, page, bounds, (2,), source_bgr=True)
+        if score >= 0.8 and (value := registry_district_line(text, block["text"]))
+    }
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _supplement_internal_authority(ocr: Any, result: Any) -> list[OcrTextBlock]:
+    blocks = _extract_text_blocks(result)
+    bounds = authority_prefix_box(blocks)
+    if bounds is None:
+        return blocks
+    candidates = {
+        text.upper() for text, score in _reread_crop(ocr, result, bounds, (1, 2))
+        if score >= 0.88 and re.search(r"\b(?:О?УФМС|МВД|РОССИИ)\b", text, re.IGNORECASE)
+    }
+    if len(candidates) == 1:
+        blocks.append({"text": candidates.pop(), "box": bounds})
+    return blocks
+
+
 def _reread_crop(
-    ocr: Any, page: Any, bounds: tuple[int, int, int, int], scales: tuple[int, ...]
+    ocr: Any, page: Any, bounds: tuple[int, int, int, int], scales: tuple[int, ...],
+    *, source_bgr: bool = False,
 ) -> list[tuple[str, float]]:
     import numpy as np
     from PIL import Image, ImageOps
@@ -269,7 +300,10 @@ def _reread_crop(
     if right <= left or bottom <= top:
         return []
 
-    crop = Image.fromarray(pixels[top:bottom, left:right])
+    region = pixels[top:bottom, left:right]
+    if source_bgr and region.ndim == 3 and region.shape[2] == 3:
+        region = region[:, :, ::-1]
+    crop = Image.fromarray(region)
     gray = ImageOps.autocontrast(ImageOps.grayscale(crop))
     crops = [
         np.asarray(ImageOps.expand(
@@ -300,9 +334,13 @@ def _select_document_page(
         def reread_word(index: int, block: OcrTextBlock) -> str | None:
             return _reread_birth_word(ocr, results[index], block) if ocr is not None else None
 
+        def reread_registry_line(index: int, block: OcrTextBlock) -> str | None:
+            return _reread_birth_registry_line(ocr, results[index], block) if ocr is not None else None
+
         return merge_birth_certificate_pages(
             [_extract_text_blocks(result) for result in results],
             reread_word=reread_word,
+            reread_registry_line=reread_registry_line,
         )
     if document_type == "russianMarriageCertificate":
         def reread_day(index: int, bounds: tuple[int, int, int, int]) -> int | None:
@@ -416,6 +454,15 @@ def _select_residence_permit_page(
         if ocr is not None and path is not None and path.suffix.lower() == ".pdf":
             blocks, pdf_blocks = _residence_permit_pdf_blocks(ocr, path, index, result, blocks)
         best = match_residence_permit(blocks, pdf_blocks)
+        if (
+            ocr is not None and path is not None and path.suffix.lower() != ".pdf"
+            and 2 <= best.score[2] < len(best.data)
+        ):
+            if (enlarged := _upscaled_permit_image(result)) is not None:
+                for retry_result in ocr.predict(enlarged):
+                    candidate = match_residence_permit(_extract_text_blocks(retry_result))
+                    if candidate.is_plausible and candidate.score > best.score:
+                        best = candidate
         if ocr is not None and path is not None and best.linked_fields < 3:
             with closing(_rotated_residence_permit_page(ocr, path, index)) as rotated_results:
                 for rotated in rotated_results:
@@ -428,6 +475,22 @@ def _select_residence_permit_page(
             return best.data
 
     return parse_residence_permit_data([])
+
+
+def _upscaled_permit_image(result: Any) -> Any:
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    pixels = result.get("doc_preprocessor_res", {}).get("output_img")
+    if not isinstance(pixels, np.ndarray):
+        return None
+    height, width = pixels.shape[:2]
+    if not 0 < max(width, height) <= 1200:
+        return None
+    scale = min(3.0, 2400 / max(width, height))
+    gray = ImageOps.autocontrast(ImageOps.grayscale(Image.fromarray(pixels)))
+    resized = gray.resize((round(width * scale), round(height * scale)), Image.Resampling.LANCZOS)
+    return np.asarray(resized.convert("RGB"))
 
 
 def _residence_permit_pdf_blocks(
