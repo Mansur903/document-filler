@@ -3,6 +3,7 @@ import importlib.util
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -14,6 +15,7 @@ from recognize_passport import (
     _predict_internal_pdf_pages,
     _validate_document_type,
     _validate_input_path,
+    recognize_document,
 )
 
 
@@ -105,6 +107,111 @@ class RecognizeDocumentTest(unittest.TestCase):
         )
 
         self.assertTrue(all(value is None for value in data.values()))
+
+    @unittest.skipUnless(
+        all(importlib.util.find_spec(package) for package in ("PIL", "numpy", "pypdfium2")),
+        "OCR raster dependencies are unavailable",
+    )
+    def test_residence_permit_retries_pdf_and_image_rotations_only_when_needed(self) -> None:
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        upright = Image.new("RGB", (80, 120), "white")
+        ImageDraw.Draw(upright).rectangle((4, 4, 16, 20), fill="black")
+        complete = result([
+            "ID Number: 784000012345678",
+            "File: 103/2025/2/765432",
+            "Expiry Date: 25/09/2028",
+            "Profession: Engineer",
+            "Employer: Example Company",
+        ])
+        weak = result(["Profession", "Employer", "784000099999999"])
+        attempt_count = {0: 1, 90: 3, 180: 4, 270: 2}
+
+        with tempfile.TemporaryDirectory() as directory:
+            for suffix in (".pdf", ".png", ".jpg"):
+                for clockwise in (0, 90, 180, 270):
+                    with self.subTest(suffix=suffix, rotation=clockwise):
+                        original = upright.rotate(-clockwise, expand=True)
+                        path = Path(directory) / f"permit-{clockwise}{suffix}"
+                        original.save(path)
+                        original_pixels = np.asarray(original)
+
+                        def predict(source):
+                            pixels = original_pixels if isinstance(source, str) else source
+                            height, width = pixels.shape[:2]
+                            marker = pixels[:height // 4, :width // 4]
+                            return [complete if height > width and np.any(marker < 60) else weak]
+
+                        ocr = Mock()
+                        ocr.predict.side_effect = predict
+                        with patch.dict(sys.modules, {"paddleocr": Mock(PaddleOCR=Mock(return_value=ocr))}):
+                            data = recognize_document(path, "uaeResidencePermit")
+
+                        self.assertEqual(data["residencepermitID"], "784000012345678")
+                        self.assertEqual(data["visaID"], "103/2025/2/765432")
+                        self.assertEqual(data["visaValidUntil"], "2028-09-25")
+                        self.assertEqual(ocr.predict.call_count, attempt_count[clockwise])
+
+    @unittest.skipUnless(
+        all(importlib.util.find_spec(package) for package in ("PIL", "numpy", "pypdfium2")),
+        "OCR raster dependencies are unavailable",
+    )
+    def test_prefers_pdf_text_layer_and_retries_missing_expiry_label(self) -> None:
+        content = "\n".join(
+            f"BT /F1 8 Tf {x} {y} Td ({value}) Tj ET"
+            for x, y, value in (
+                (340, 650, "784000012345678"),
+                (340, 628, "103/2025/7654321"),
+                (245, 560, "Civil Engineer"),
+                (290, 535, "Example Company"),
+                (190, 512, "2028/09/25"),
+                (380, 512, "2026/09/24"),
+            )
+        ).encode("ascii")
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R "
+            b"/Resources << /Font << /F1 5 0 R >> >> >>",
+            b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ]
+        pdf = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for i, obj in enumerate(objects, 1):
+            offsets.append(len(pdf))
+            pdf.extend(b"%d 0 obj\n" % i + obj + b"\nendobj\n")
+        xref = len(pdf)
+        pdf.extend(b"xref\n0 %d\n0000000000 65535 f \n" % len(offsets))
+        pdf.extend(b"".join(b"%010d 00000 n \n" % offset for offset in offsets[1:]))
+        pdf.extend(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(offsets), xref))
+
+        ocr = Mock()
+        ocr.predict.side_effect = [
+            [{
+                "rec_texts": ["Profession", "Background", "Employer"],
+                "rec_boxes": [(850, 479, 960, 501), (300, 499, 430, 519), (850, 525, 960, 547)],
+            }],
+            [
+                {"rec_texts": ["Expiry Date"], "rec_boxes": [(100, 30, 200, 56)]},
+                {"rec_texts": ["Issue Date"], "rec_boxes": [(100, 30, 200, 56)]},
+            ],
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "permit-with-text.pdf"
+            path.write_bytes(pdf)
+            with patch.dict(sys.modules, {"paddleocr": Mock(PaddleOCR=Mock(return_value=ocr))}):
+                data = recognize_document(path, "uaeResidencePermit")
+
+        self.assertEqual(data, {
+            "residencepermitID": "784000012345678",
+            "visaID": "103/2025/7654321",
+            "visaValidUntil": "2028-09-25",
+            "currentOccupation": "Civil Engineer",
+            "employer": "Example Company",
+        })
+        self.assertEqual(ocr.predict.call_count, 2)
 
     def test_rejects_empty_ocr_result(self) -> None:
         with self.assertRaisesRegex(ValueError, "no document pages"):

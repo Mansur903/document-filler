@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from collections.abc import Generator
+from contextlib import closing, redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -28,8 +29,11 @@ from passport_data_model import (
     ResidencePermitData,
 )
 from residence_permit_parser import (
-    has_residence_permit_anchors,
+    expiry_label_needs_retry,
+    is_residence_permit_date_label,
+    match_residence_permit,
     parse_residence_permit_data,
+    pdf_date_values,
 )
 
 
@@ -62,6 +66,9 @@ def recognize_document(
             and document_file_path.suffix.lower() == ".pdf"
             else list(ocr.predict(str(document_file_path)))
         )
+
+        if document_type == "uaeResidencePermit":
+            return _select_residence_permit_page(results, ocr, document_file_path)
 
         if document_type == "russianInternalPassport":
             pages = [_extract_text_blocks(result) for result in results]
@@ -395,20 +402,152 @@ def _select_passport_page(results: Any) -> PassportData:
     return parse_passport_data([])
 
 
-def _select_residence_permit_page(results: Any) -> ResidencePermitData:
-    has_pages = False
-
-    for result in results:
-        has_pages = True
-        ocr_blocks = _extract_text_blocks(result)
-
-        if has_residence_permit_anchors(ocr_blocks):
-            return parse_residence_permit_data(ocr_blocks)
-
-    if not has_pages:
+def _select_residence_permit_page(
+    results: list[Any],
+    ocr: Any = None,
+    path: Path | None = None,
+) -> ResidencePermitData:
+    if not results:
         raise ValueError("OCR returned no document pages.")
 
+    for index, result in enumerate(results):
+        blocks = _extract_text_blocks(result)
+        pdf_blocks: list[OcrTextBlock] = []
+        if ocr is not None and path is not None and path.suffix.lower() == ".pdf":
+            blocks, pdf_blocks = _residence_permit_pdf_blocks(ocr, path, index, result, blocks)
+        best = match_residence_permit(blocks, pdf_blocks)
+        if ocr is not None and path is not None and best.linked_fields < 3:
+            with closing(_rotated_residence_permit_page(ocr, path, index)) as rotated_results:
+                for rotated in rotated_results:
+                    candidate = match_residence_permit(_extract_text_blocks(rotated))
+                    if candidate.is_plausible and candidate.score > best.score:
+                        best = candidate
+                    if best.linked_fields >= 3 and all(best.data.values()):
+                        break
+        if best.is_plausible:
+            return best.data
+
     return parse_residence_permit_data([])
+
+
+def _residence_permit_pdf_blocks(
+    ocr: Any, path: Path, index: int, result: Any, blocks: list[OcrTextBlock]
+) -> tuple[list[OcrTextBlock], list[OcrTextBlock]]:
+    """Maps visible PDF text and raster labels into the same page coordinates."""
+    import pypdfium2
+
+    with pypdfium2.PdfDocument(str(path)) as pdf, closing(pdf[index]) as page:
+        with closing(page.get_textpage()) as text_page:
+            rects = [text_page.get_rect(i) for i in range(text_page.count_rects())]
+            text_rects = [
+                (rect, text) for rect in rects
+                if rect[0] < rect[2] and rect[1] < rect[3]
+                and (text := text_page.get_text_bounded(*rect).strip())
+            ]
+        if not text_rects:
+            return blocks, []
+
+        scale = min(2.0, 3000 / max(page.get_size()))
+        with closing(page.render(scale=scale)) as bitmap:
+            position = bitmap.get_posconv(page)
+            native = []
+            for (left, bottom, right, top), text in text_rects:
+                x0, y0 = position.to_bitmap(left, top)
+                x1, y1 = position.to_bitmap(right, bottom)
+                native.append({"text": text, "box": (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))})
+
+            pixels = result.get("doc_preprocessor_res", {}).get("output_img")
+            if pixels is not None:
+                height, width = pixels.shape[:2]
+                blocks = [
+                    {
+                        "text": block["text"],
+                        "box": (
+                            round(block["box"][0] * bitmap.width / width),
+                            round(block["box"][1] * bitmap.height / height),
+                            round(block["box"][2] * bitmap.width / width),
+                            round(block["box"][3] * bitmap.height / height),
+                        ),
+                    }
+                    for block in blocks
+                ]
+
+            dates = pdf_date_values(native)
+            if 0 < len(dates) <= 4 and expiry_label_needs_retry([*native, *blocks]):
+                blocks = [*blocks, *_read_residence_permit_date_labels(ocr, bitmap.to_pil(), dates)]
+            return blocks, native
+
+
+def _read_residence_permit_date_labels(ocr: Any, image: Any, dates: list[OcrTextBlock]) -> list[OcrTextBlock]:
+    """Re-reads the small printed labels beside dates from the PDF text layer."""
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    scale, border = 2, 14
+    crops = []
+    offsets = []
+    for date_block in dates:
+        _, top, right, bottom = date_block["box"]
+        height = bottom - top
+        left = max(0, right + round(2.4 * height))
+        crop_top = max(0, top - round(0.35 * height))
+        crop_right = min(image.width, right + round(12.6 * height))
+        crop_bottom = min(image.height, bottom + round(1.8 * height))
+        if left >= crop_right or crop_top >= crop_bottom:
+            continue
+        gray = ImageOps.autocontrast(ImageOps.grayscale(image.crop((left, crop_top, crop_right, crop_bottom))))
+        enlarged = gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
+        crops.append(np.asarray(ImageOps.expand(enlarged, border=border, fill="white").convert("RGB")))
+        offsets.append((left, crop_top))
+    if not crops:
+        return []
+
+    labels: list[OcrTextBlock] = []
+    for result, (left, top) in zip(ocr.predict(crops), offsets):
+        for block in _extract_text_blocks(result):
+            if not is_residence_permit_date_label(block["text"]):
+                continue
+            x0, y0, x1, y1 = block["box"]
+            labels.append({
+                "text": block["text"],
+                "box": (
+                    left + round((x0 - border) / scale),
+                    top + round((y0 - border) / scale),
+                    left + round((x1 - border) / scale),
+                    top + round((y1 - border) / scale),
+                ),
+            })
+    return labels
+
+
+def _rotated_residence_permit_page(
+    ocr: Any, path: Path, page_index: int
+) -> Generator[Any, None, None]:
+    """Retries one page with the existing OCR model at each quarter-turn."""
+    import numpy as np
+
+    angles = (90, 270, 180)
+    if path.suffix.lower() == ".pdf":
+        import pypdfium2
+
+        with pypdfium2.PdfDocument(str(path)) as pdf:
+            page = pdf[page_index]
+            try:
+                scale = min(2.0, 3000 / max(page.get_size()))
+                for angle in angles:
+                    image = page.render(scale=scale, rotation=angle).to_pil().convert("RGB")
+                    yield from ocr.predict(np.asarray(image))
+            finally:
+                page.close()
+        return
+
+    from PIL import Image, ImageOps
+
+    with Image.open(path) as image:
+        pixels = np.asarray(ImageOps.exif_transpose(image).convert("RGB"))
+    for angle in angles:
+        rotated = np.ascontiguousarray(np.rot90(pixels, -(angle // 90)))
+        yield from ocr.predict(rotated)
 
 
 def _extract_text_blocks(result: Any) -> list[OcrTextBlock]:

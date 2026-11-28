@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from passport_data_model import OcrTextBlock
 from residence_permit_parser import (
     has_residence_permit_anchors,
+    match_residence_permit,
     parse_residence_permit_data,
 )
 
@@ -109,6 +110,51 @@ class ResidencePermitParserTest(unittest.TestCase):
         ]
 
         self.assertIsNone(parse_residence_permit_data(blocks)["visaValidUntil"])
+
+    def test_reads_new_labels_and_four_part_file_number(self) -> None:
+        blocks = [
+            block("ID Number", (400, 20, 480, 40)),
+            block("784000012345678", (200, 20, 360, 40)),
+            block("File", (400, 65, 480, 85)),
+            block("103 / 2025 / 2 / 765432", (200, 65, 360, 85)),
+            block("Civil Engineer", (60, 120, 220, 140)),
+            block("Professionl zl", (400, 120, 480, 140)),
+            block("Expiry Date", (180, 172, 280, 192)),
+            block("25/09/2028", (60, 150, 160, 170)),
+            block("Issue Date", (400, 172, 480, 192)),
+            block("24/09/2026", (300, 150, 390, 170)),
+        ]
+        data = parse_residence_permit_data(blocks)
+        self.assertTrue(has_residence_permit_anchors(blocks))
+        self.assertEqual(data["residencepermitID"], "784000012345678")
+        self.assertEqual(data["visaID"], "103/2025/2/765432")
+        self.assertEqual(data["currentOccupation"], "Civil Engineer")
+        self.assertEqual(data["visaValidUntil"], "2028-09-25")
+
+        without_expiry = [item for item in blocks if item["text"] != "25/09/2028"]
+        self.assertIsNone(parse_residence_permit_data(without_expiry)["visaValidUntil"])
+
+    def test_does_not_extract_a_file_number_from_an_invalid_longer_identifier(self) -> None:
+        data = parse_residence_permit_data([
+            block("File 103/2025/2/765432/99", (0, 0, 300, 20)),
+            block("Profile summary", (0, 25, 230, 45)),
+        ])
+        self.assertIsNone(data["visaID"])
+
+    def test_does_not_reuse_one_ocr_block_for_occupation_and_employer(self) -> None:
+        data = parse_residence_permit_data([
+            block("Profession", (400, 120, 480, 140)),
+            block("Background", (120, 143, 220, 163)),
+            block("Employer", (400, 166, 480, 186)),
+        ])
+
+        self.assertIsNone(data["currentOccupation"])
+        self.assertIsNone(data["employer"])
+
+    def test_requires_expiry_label_for_a_date_from_the_pdf_text_layer(self) -> None:
+        values = [block("2027/09/25", (100, 110, 200, 130))]
+        data = match_residence_permit([], values).data
+        self.assertIsNone(data["visaValidUntil"])
 
 
 if __name__ == "__main__":
